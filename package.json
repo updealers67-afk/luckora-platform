@@ -1,0 +1,17 @@
+{
+  "name": "luckora-platform",
+  "version": "1.0.0",
+  "private": true,
+  "description": "LUCKORA - Premium Daily Lottery Platform (Legal Review Prototype)",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "install:all": "npm --prefix backend install && npm --prefix web install",
+    "build": "npm --prefix web run build",
+    "build:web": "npm --prefix web run build",
+    "dev": "node backend/src/server.js",
+    "start": "node backend/src/server.js",
+    "test:backend": "node --test backend/tests/api.test.js"
+  }
+}

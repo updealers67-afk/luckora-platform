@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: luckora-platform
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: LUCKORA_JWT_SECRET
+        generateValue: true
+      - key: LUCKORA_DB_PATH
+        value: /app/data/luckora.db

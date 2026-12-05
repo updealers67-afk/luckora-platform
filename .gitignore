@@ -1,0 +1,13 @@
+node_modules/
+backend/node_modules/
+web/node_modules/
+backend/data/
+web/dist/
+web/tsconfig.tsbuildinfo
+.env
+.DS_Store
+*.log
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
