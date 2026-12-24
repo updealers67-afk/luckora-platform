@@ -60,6 +60,7 @@ fun LuckoraMobileRoot() {
     var user by remember { mutableStateOf<UserProfile?>(null) }
     var tickets by remember { mutableStateOf<List<DigitalTicket>>(emptyList()) }
     var transactions by remember { mutableStateOf<List<TransactionRecord>>(emptyList()) }
+    var wallet by remember { mutableStateOf<WalletSnapshot?>(null) }
 
     suspend fun refreshPublic() {
         runCatching {
@@ -77,6 +78,7 @@ fun LuckoraMobileRoot() {
         runCatching {
             tickets = api.fetchMyTickets()
             transactions = api.fetchMyTransactions()
+            wallet = api.fetchWallet()
         }
     }
 
@@ -207,6 +209,7 @@ fun LuckoraMobileRoot() {
                         MobileTab.HISTORY -> HistoryScreen(user = user, transactions = transactions)
                         MobileTab.PROFILE -> ProfileScreen(
                             user = user,
+                            wallet = wallet,
                             busy = busy,
                             onDemoLogin = {
                                 scope.launch {
@@ -227,11 +230,21 @@ fun LuckoraMobileRoot() {
                                     busy = false
                                 }
                             },
+                            onWithdraw = { bankId, amount ->
+                                scope.launch {
+                                    busy = true
+                                    errorMsg = null
+                                    runCatching { wallet = api.requestSimulatedWithdrawal(bankId, amount) }
+                                        .onFailure { errorMsg = it.message }
+                                    busy = false
+                                }
+                            },
                             onLogout = {
                                 api.authToken = null
                                 user = null
                                 tickets = emptyList()
                                 transactions = emptyList()
+                                wallet = null
                             }
                         )
                     }

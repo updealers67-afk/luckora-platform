@@ -229,12 +229,18 @@ fun HistoryScreen(
 @Composable
 fun ProfileScreen(
     user: UserProfile?,
+    wallet: WalletSnapshot?,
     busy: Boolean,
     onDemoLogin: () -> Unit,
     onSubmitKyc: (String) -> Unit,
+    onWithdraw: (String, Long) -> Unit,
     onLogout: () -> Unit
 ) {
     var kycInput by remember { mutableStateOf("") }
+    var selectedBankId by remember(wallet) {
+        mutableStateOf(wallet?.bankAccounts?.firstOrNull { it.isDefault }?.id ?: wallet?.bankAccounts?.firstOrNull()?.id.orEmpty())
+    }
+    var withdrawInput by remember { mutableStateOf("1000") }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -276,6 +282,61 @@ fun ProfileScreen(
                         Text("${user.email} • ${user.phone}", fontSize = 12.sp, color = LuckoraColors.TextSecondary)
                         Text("KYC Status: ${user.kycStatus}", fontSize = 12.sp, color = LuckoraColors.Success)
                         Text("Language: ${user.language.uppercase()} • Real-money payments: DISABLED", fontSize = 11.sp, color = LuckoraColors.GoldHighlight)
+                    }
+                }
+            }
+            item {
+                Surface(
+                    color = LuckoraColors.CardBg,
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.dp, LuckoraColors.GoldPrimary.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("Total Earnings & Withdrawal (Demo)", fontWeight = FontWeight.Bold, color = LuckoraColors.GoldHighlight)
+                        Text(
+                            "Total Earnings: Rs. ${formatExact(wallet?.summary?.totalEarningsLkr ?: 0L)} • Available: Rs. ${formatExact(wallet?.summary?.availableBalanceLkr ?: 0L)}",
+                            fontSize = 13.sp,
+                            color = LuckoraColors.Success
+                        )
+                        Text("Select Bank Account Option:", fontSize = 12.sp, color = LuckoraColors.TextSecondary)
+                        (wallet?.bankAccounts ?: emptyList()).forEach { bank ->
+                            val isSelected = selectedBankId == bank.id
+                            Surface(
+                                color = if (isSelected) LuckoraColors.BgPrimary else LuckoraColors.BgSecondary,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, if (isSelected) LuckoraColors.GoldPrimary else LuckoraColors.TextSecondary.copy(alpha = 0.2f)),
+                                onClick = { selectedBankId = bank.id },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(modifier = Modifier.padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Column {
+                                        Text(bank.bankName, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                        Text("${bank.accountNumberMasked} • ${bank.branchName}", fontSize = 11.sp, color = LuckoraColors.TextSecondary)
+                                    }
+                                    RadioButton(selected = isSelected, onClick = { selectedBankId = bank.id })
+                                }
+                            }
+                        }
+                        OutlinedTextField(
+                            value = withdrawInput,
+                            onValueChange = { withdrawInput = it },
+                            label = { Text("Withdrawal Amount (Min Rs. 500)") },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Button(
+                            onClick = {
+                                val amt = withdrawInput.toLongOrNull() ?: 0L
+                                if (selectedBankId.isNotEmpty() && amt >= 500) {
+                                    onWithdraw(selectedBankId, amt)
+                                }
+                            },
+                            enabled = !busy && selectedBankId.isNotEmpty(),
+                            colors = ButtonDefaults.buttonColors(containerColor = LuckoraColors.Success, contentColor = LuckoraColors.BgPrimary),
+                            modifier = Modifier.fillMaxWidth().height(48.dp)
+                        ) {
+                            Text("Submit Simulated Withdrawal (Demo)", fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }

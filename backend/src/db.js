@@ -206,6 +206,47 @@ export function createDatabase(dbPath) {
       PRIMARY KEY (key, user_id, endpoint)
     );
 
+    CREATE TABLE IF NOT EXISTS earnings_ledger (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id),
+      draw_id TEXT REFERENCES draws(id),
+      ticket_code TEXT DEFAULT '',
+      tier TEXT NOT NULL DEFAULT 'DEMO_PRIZE',
+      amount INTEGER NOT NULL CHECK (amount > 0),
+      currency TEXT NOT NULL DEFAULT 'LKR',
+      status TEXT NOT NULL DEFAULT 'CREDITED_DEMO' CHECK (status IN ('CREDITED_DEMO', 'VOIDED')),
+      description TEXT NOT NULL,
+      is_demo INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS bank_accounts (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id),
+      bank_name TEXT NOT NULL,
+      account_holder_name TEXT NOT NULL,
+      account_number_masked TEXT NOT NULL,
+      account_number_last4 TEXT NOT NULL,
+      branch_name TEXT NOT NULL,
+      is_default INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS withdrawals (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id),
+      bank_account_id TEXT NOT NULL REFERENCES bank_accounts(id),
+      amount INTEGER NOT NULL CHECK (amount > 0),
+      currency TEXT NOT NULL DEFAULT 'LKR',
+      withdrawal_mode TEXT NOT NULL DEFAULT 'SIMULATED_BANK_TRANSFER',
+      status TEXT NOT NULL CHECK (status IN ('SIMULATED_REQUESTED', 'SIMULATED_SETTLED', 'CANCELLED_DEMO')),
+      reference_code TEXT NOT NULL UNIQUE,
+      note TEXT DEFAULT '',
+      is_demo INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      processed_at TEXT
+    );
+
     CREATE INDEX IF NOT EXISTS idx_tickets_user ON tickets(user_id);
     CREATE INDEX IF NOT EXISTS idx_tickets_user_created ON tickets(user_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_tickets_draw ON tickets(draw_id);
@@ -216,9 +257,13 @@ export function createDatabase(dbPath) {
     CREATE INDEX IF NOT EXISTS idx_notif_user_created ON notifications(user_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_draws_date ON draws(draw_date DESC, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_earnings_user ON earnings_ledger(user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_bank_accounts_user ON bank_accounts(user_id);
+    CREATE INDEX IF NOT EXISTS idx_withdrawals_user ON withdrawals(user_id, created_at DESC);
   `);
 
   seedInitialData(db);
+  seedWalletDemoData(db);
   return db;
 }
 
@@ -468,5 +513,48 @@ function seedInitialData(db) {
   const insertPerm = db.prepare('INSERT INTO role_permissions (role, permission, allowed) VALUES (?, ?, ?)');
   for (const [role, perm, allowed] of permissions) {
     insertPerm.run(role, perm, allowed);
+  }
+}
+
+function seedWalletDemoData(db) {
+  const customer = db.prepare("SELECT id, full_name FROM users WHERE id = 'usr_customer_demo'").get();
+  if (!customer) return;
+
+  const now = new Date().toISOString();
+  const hasBanks = db.prepare('SELECT id FROM bank_accounts WHERE user_id = ? LIMIT 1').get(customer.id);
+  if (!hasBanks) {
+    const insertBank = db.prepare(`
+      INSERT INTO bank_accounts (id, user_id, bank_name, account_holder_name, account_number_masked, account_number_last4, branch_name, is_default, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    insertBank.run('bnk_demo_01', customer.id, 'Commercial Bank of Ceylon PLC', customer.full_name, '**** **** 4821', '4821', 'Colombo 03 (Kollupitiya)', 1, now);
+    insertBank.run('bnk_demo_02', customer.id, 'Sampath Bank PLC', customer.full_name, '**** **** 7390', '7390', 'Nugegoda Super Branch', 0, now);
+  }
+
+  const hasEarnings = db.prepare('SELECT id FROM earnings_ledger WHERE user_id = ? LIMIT 1').get(customer.id);
+  if (!hasEarnings) {
+    const insertEarning = db.prepare(`
+      INSERT INTO earnings_ledger (id, user_id, draw_id, ticket_code, tier, amount, currency, status, description, is_demo, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'LKR', 'CREDITED_DEMO', ?, 1, ?)
+    `);
+    insertEarning.run('ern_demo_01', customer.id, 'draw_2026_12_04', 'A7K294', 'SECOND', 10000, 'Simulated Draw LK-2026-1204 Prize Match (DEMO ONLY)', '2026-12-04T15:10:00.000Z');
+    insertEarning.run('ern_demo_02', customer.id, 'draw_2026_12_03', 'C5R702', 'THIRD', 2500, 'Simulated Draw LK-2026-1203 Prize Match (DEMO ONLY)', '2026-12-03T15:10:00.000Z');
+  }
+
+  const hasWithdrawals = db.prepare('SELECT id FROM withdrawals WHERE user_id = ? LIMIT 1').get(customer.id);
+  if (!hasWithdrawals) {
+    db.prepare(`
+      INSERT INTO withdrawals (id, user_id, bank_account_id, amount, currency, withdrawal_mode, status, reference_code, note, is_demo, created_at, processed_at)
+      VALUES (?, ?, ?, ?, 'LKR', 'SIMULATED_BANK_TRANSFER', 'SIMULATED_SETTLED', ?, ?, 1, ?, ?)
+    `).run(
+      'wdr_demo_01',
+      customer.id,
+      'bnk_demo_01',
+      2500,
+      'LK-WDR-401920',
+      'Simulated bank withdrawal settled to Commercial Bank ****4821 (DEMO ONLY)',
+      '2026-12-04T16:20:00.000Z',
+      '2026-12-04T16:25:00.000Z'
+    );
   }
 }

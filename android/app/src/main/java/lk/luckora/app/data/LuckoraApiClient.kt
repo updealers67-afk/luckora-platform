@@ -143,6 +143,57 @@ class LuckoraApiClient(
         parseUser(res.getJSONObject("user"))
     }
 
+    suspend fun fetchWallet(): WalletSnapshot = withContext(Dispatchers.IO) {
+        parseWallet(getJson("/api/account/wallet"))
+    }
+
+    suspend fun requestSimulatedWithdrawal(bankAccountId: String, amount: Long): WalletSnapshot = withContext(Dispatchers.IO) {
+        val res = postJson(
+            "/api/account/withdrawals",
+            JSONObject()
+                .put("bankAccountId", bankAccountId)
+                .put("amount", amount)
+                .put("simulatedAcknowledgement", true),
+            idempotencyKey = UUID.randomUUID().toString()
+        )
+        parseWallet(res)
+    }
+
+    private fun parseWallet(res: JSONObject): WalletSnapshot {
+        val s = res.getJSONObject("summary")
+        val summary = WalletSummary(
+            totalEarningsLkr = s.getLong("totalEarningsLkr"),
+            withdrawnLkr = s.getLong("withdrawnLkr"),
+            pendingWithdrawalLkr = s.getLong("pendingWithdrawalLkr"),
+            availableBalanceLkr = s.getLong("availableBalanceLkr")
+        )
+        val bArr = res.getJSONArray("bankAccounts")
+        val banks = (0 until bArr.length()).map { idx ->
+            val b = bArr.getJSONObject(idx)
+            BankAccountItem(
+                id = b.getString("id"),
+                bankName = b.getString("bankName"),
+                accountHolderName = b.getString("accountHolderName"),
+                accountNumberMasked = b.getString("accountNumberMasked"),
+                branchName = b.getString("branchName"),
+                isDefault = b.optBoolean("isDefault", false)
+            )
+        }
+        val wArr = res.getJSONArray("withdrawals")
+        val withdrawals = (0 until wArr.length()).map { idx ->
+            val w = wArr.getJSONObject(idx)
+            WithdrawalRecord(
+                id = w.getString("id"),
+                bankName = w.getString("bankName"),
+                accountNumberMasked = w.getString("accountNumberMasked"),
+                amount = w.getLong("amount"),
+                status = w.getString("status"),
+                referenceCode = w.getString("referenceCode")
+            )
+        }
+        return WalletSnapshot(summary = summary, bankAccounts = banks, withdrawals = withdrawals)
+    }
+
     fun subscribeCounterStream(
         onSnapshot: (CounterSnapshot) -> Unit,
         onStatusChanged: (Boolean) -> Unit

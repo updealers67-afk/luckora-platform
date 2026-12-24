@@ -516,6 +516,282 @@ export function createApp(db, realtime) {
     });
   });
 
+  function buildWalletSnapshot(userId) {
+    const totalEarnings = db
+      .prepare("SELECT COALESCE(SUM(amount), 0) AS total FROM earnings_ledger WHERE user_id = ? AND status = 'CREDITED_DEMO'")
+      .get(userId).total;
+    const settledWithdrawals = db
+      .prepare("SELECT COALESCE(SUM(amount), 0) AS total FROM withdrawals WHERE user_id = ? AND status = 'SIMULATED_SETTLED'")
+      .get(userId).total;
+    const pendingWithdrawals = db
+      .prepare("SELECT COALESCE(SUM(amount), 0) AS total FROM withdrawals WHERE user_id = ? AND status = 'SIMULATED_REQUESTED'")
+      .get(userId).total;
+    const availableBalance = Math.max(0, totalEarnings - settledWithdrawals - pendingWithdrawals);
+
+    const earnings = db
+      .prepare(`
+        SELECT e.*, d.draw_code
+        FROM earnings_ledger e
+        LEFT JOIN draws d ON d.id = e.draw_id
+        WHERE e.user_id = ?
+        ORDER BY e.created_at DESC
+        LIMIT 50
+      `)
+      .all(userId);
+
+    const bankAccounts = db
+      .prepare('SELECT * FROM bank_accounts WHERE user_id = ? ORDER BY is_default DESC, created_at DESC')
+      .all(userId);
+
+    const withdrawals = db
+      .prepare(`
+        SELECT w.*, b.bank_name, b.account_number_masked, b.branch_name
+        FROM withdrawals w
+        JOIN bank_accounts b ON b.id = w.bank_account_id
+        WHERE w.user_id = ?
+        ORDER BY w.created_at DESC
+        LIMIT 50
+      `)
+      .all(userId);
+
+    return {
+      summary: {
+        totalEarningsLkr: totalEarnings,
+        withdrawnLkr: settledWithdrawals,
+        pendingWithdrawalLkr: pendingWithdrawals,
+        availableBalanceLkr: availableBalance,
+        currency: 'LKR',
+        isDemo: true,
+        realPayoutsEnabled: false
+      },
+      earnings: earnings.map((e) => ({
+        id: e.id,
+        drawCode: e.draw_code || 'PROTOTYPE',
+        ticketCode: e.ticket_code,
+        tier: e.tier,
+        amount: e.amount,
+        currency: e.currency,
+        status: e.status,
+        description: e.description,
+        createdAt: e.created_at
+      })),
+      bankAccounts: bankAccounts.map((b) => ({
+        id: b.id,
+        bankName: b.bank_name,
+        accountHolderName: b.account_holder_name,
+        accountNumberMasked: b.account_number_masked,
+        accountNumberLast4: b.account_number_last4,
+        branchName: b.branch_name,
+        isDefault: Boolean(b.is_default),
+        createdAt: b.created_at
+      })),
+      withdrawals: withdrawals.map((w) => ({
+        id: w.id,
+        bankAccountId: w.bank_account_id,
+        bankName: w.bank_name,
+        accountNumberMasked: w.account_number_masked,
+        branchName: w.branch_name,
+        amount: w.amount,
+        currency: w.currency,
+        withdrawalMode: w.withdrawal_mode,
+        status: w.status,
+        referenceCode: w.reference_code,
+        note: w.note,
+        isDemo: Boolean(w.is_demo),
+        createdAt: w.created_at,
+        processedAt: w.processed_at
+      }))
+    };
+  }
+
+  app.get('/api/account/wallet', auth, (req, res) => {
+    res.json(buildWalletSnapshot(req.user.id));
+  });
+
+  app.post('/api/account/bank-accounts', auth, writeRateLimit, (req, res) => {
+    const bankName = String(req.body?.bankName || '').trim();
+    const accountHolderName = String(req.body?.accountHolderName || '').trim();
+    const rawNumber = String(req.body?.accountNumber || '').replace(/[\s-]/g, '');
+    const branchName = String(req.body?.branchName || '').trim();
+    const isDefault = Boolean(req.body?.isDefault);
+
+    if (bankName.length < 3 || bankName.length > 80) {
+      return res.status(400).json({ error: 'Bank name must be between 3 and 80 characters.' });
+    }
+    if (accountHolderName.length < 2 || accountHolderName.length > 80) {
+      return res.status(400).json({ error: 'Account holder name is required.' });
+    }
+    if (!/^\d{6,20}$/.test(rawNumber)) {
+      return res.status(400).json({ error: 'Account number must be 6 to 20 digits.' });
+    }
+    if (branchName.length < 2 || branchName.length > 80) {
+      return res.status(400).json({ error: 'Branch name is required.' });
+    }
+
+    const last4 = rawNumber.slice(-4);
+    const masked = `**** **** ${last4}`;
+    const id = `bnk_${crypto.randomUUID().slice(0, 10)}`;
+    const now = new Date().toISOString();
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const existingCount = db.prepare('SELECT COUNT(*) AS cnt FROM bank_accounts WHERE user_id = ?').get(req.user.id).cnt;
+      const shouldBeDefault = isDefault || existingCount === 0 ? 1 : 0;
+      if (shouldBeDefault) {
+        db.prepare('UPDATE bank_accounts SET is_default = 0 WHERE user_id = ?').run(req.user.id);
+      }
+      db.prepare(`
+        INSERT INTO bank_accounts (id, user_id, bank_name, account_holder_name, account_number_masked, account_number_last4, branch_name, is_default, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(id, req.user.id, bankName, accountHolderName, masked, last4, branchName, shouldBeDefault, now);
+
+      recordAuditLog(db, {
+        actor: req.user,
+        action: 'BANK_ACCOUNT_ADDED_DEMO',
+        entityType: 'BANK_ACCOUNT',
+        entityId: id,
+        details: { bankName, last4, branchName },
+        ipAddress: req.ip
+      });
+      db.exec('COMMIT');
+      res.status(201).json(buildWalletSnapshot(req.user.id));
+    } catch {
+      db.exec('ROLLBACK');
+      res.status(400).json({ error: 'Unable to save bank account.' });
+    }
+  });
+
+  app.patch('/api/account/bank-accounts/:id/default', auth, (req, res) => {
+    const acct = db.prepare('SELECT * FROM bank_accounts WHERE id = ? AND user_id = ?').get(req.params.id, req.user.id);
+    if (!acct) return res.status(404).json({ error: 'Bank account not found.' });
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare('UPDATE bank_accounts SET is_default = 0 WHERE user_id = ?').run(req.user.id);
+      db.prepare('UPDATE bank_accounts SET is_default = 1 WHERE id = ?').run(acct.id);
+      db.exec('COMMIT');
+      res.json(buildWalletSnapshot(req.user.id));
+    } catch {
+      db.exec('ROLLBACK');
+      res.status(500).json({ error: 'Unable to update default bank account.' });
+    }
+  });
+
+  app.delete('/api/account/bank-accounts/:id', auth, (req, res) => {
+    const acct = db.prepare('SELECT * FROM bank_accounts WHERE id = ? AND user_id = ?').get(req.params.id, req.user.id);
+    if (!acct) return res.status(404).json({ error: 'Bank account not found.' });
+
+    const linked = db.prepare('SELECT id FROM withdrawals WHERE bank_account_id = ? LIMIT 1').get(acct.id);
+    if (linked) {
+      return res.status(400).json({ error: 'Bank account has recorded withdrawal history and cannot be deleted for audit compliance.' });
+    }
+    db.prepare('DELETE FROM bank_accounts WHERE id = ?').run(acct.id);
+    res.json(buildWalletSnapshot(req.user.id));
+  });
+
+  app.post('/api/account/withdrawals', auth, writeRateLimit, (req, res) => {
+    const { bankAccountId, amount, simulatedAcknowledgement } = req.body || {};
+    const idempotencyKey = req.get('Idempotency-Key')?.trim() || null;
+    const parsedAmount = Number(amount);
+
+    if (simulatedAcknowledgement !== true) {
+      return res.status(400).json({
+        error: 'Explicit prototype acknowledgement is required. Real-money bank payouts are disabled.'
+      });
+    }
+    if (!bankAccountId || typeof bankAccountId !== 'string') {
+      return res.status(400).json({ error: 'Please select a destination bank account.' });
+    }
+    if (!Number.isInteger(parsedAmount) || parsedAmount < 500) {
+      return res.status(400).json({ error: 'Minimum simulated withdrawal amount is Rs. 500 (whole rupees).' });
+    }
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if (idempotencyKey) {
+        const prior = db
+          .prepare('SELECT response_json FROM idempotency_keys WHERE key = ? AND user_id = ? AND endpoint = ?')
+          .get(idempotencyKey, req.user.id, 'WITHDRAWAL');
+        if (prior) {
+          db.exec('COMMIT');
+          return res.status(201).json({ ...JSON.parse(prior.response_json), idempotentReplay: true });
+        }
+      }
+
+      const bank = db
+        .prepare('SELECT * FROM bank_accounts WHERE id = ? AND user_id = ?')
+        .get(bankAccountId, req.user.id);
+      if (!bank) {
+        throw new Error('Selected bank account not found.');
+      }
+
+      const totalEarnings = db
+        .prepare("SELECT COALESCE(SUM(amount), 0) AS total FROM earnings_ledger WHERE user_id = ? AND status = 'CREDITED_DEMO'")
+        .get(req.user.id).total;
+      const usedWithdrawals = db
+        .prepare("SELECT COALESCE(SUM(amount), 0) AS total FROM withdrawals WHERE user_id = ? AND status IN ('SIMULATED_REQUESTED', 'SIMULATED_SETTLED')")
+        .get(req.user.id).total;
+      const available = totalEarnings - usedWithdrawals;
+
+      if (parsedAmount > available) {
+        throw new Error(`Insufficient available simulated earnings. Available: Rs. ${available.toLocaleString()}`);
+      }
+
+      const id = `wdr_${crypto.randomUUID().slice(0, 10)}`;
+      const refCode = `LK-WDR-${crypto.randomInt(100000, 999999)}`;
+      const now = new Date().toISOString();
+      const note = `Simulated withdrawal request to ${bank.bank_name} (${bank.account_number_masked}) — DEMO ONLY`;
+
+      db.prepare(`
+        INSERT INTO withdrawals (id, user_id, bank_account_id, amount, currency, withdrawal_mode, status, reference_code, note, is_demo, created_at)
+        VALUES (?, ?, ?, ?, 'LKR', 'SIMULATED_BANK_TRANSFER', 'SIMULATED_REQUESTED', ?, ?, 1, ?)
+      `).run(id, req.user.id, bank.id, parsedAmount, refCode, note, now);
+
+      db.prepare(`
+        INSERT INTO notifications (id, user_id, title, message, category, is_read, created_at)
+        VALUES (?, ?, ?, ?, 'PAYOUT_DEMO', 0, ?)
+      `).run(
+        `ntf_${crypto.randomUUID().slice(0, 12)}`,
+        req.user.id,
+        `Simulated Withdrawal Requested (${refCode})`,
+        `Rs. ${parsedAmount.toLocaleString()} queued for ${bank.bank_name} (${bank.account_number_masked}). Marked DEMO ONLY.`,
+        now
+      );
+
+      recordAuditLog(db, {
+        actor: req.user,
+        action: 'WITHDRAWAL_REQUESTED_DEMO',
+        entityType: 'WITHDRAWAL',
+        entityId: id,
+        details: { bankAccountId: bank.id, bankName: bank.bank_name, last4: bank.account_number_last4, amount: parsedAmount, refCode },
+        ipAddress: req.ip
+      });
+
+      const snapshot = buildWalletSnapshot(req.user.id);
+      const responsePayload = { ...snapshot, createdWithdrawalId: id, referenceCode: refCode };
+
+      if (idempotencyKey) {
+        db.prepare(`
+          INSERT INTO idempotency_keys (key, user_id, endpoint, status_code, response_json, created_at)
+          VALUES (?, ?, 'WITHDRAWAL', 201, ?, ?)
+        `).run(idempotencyKey, req.user.id, JSON.stringify(responsePayload), now);
+      }
+
+      db.exec('COMMIT');
+      res.status(201).json(responsePayload);
+    } catch (err) {
+      db.exec('ROLLBACK');
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/account/withdrawals/live-payout', auth, (_req, res) => {
+    res.status(403).json({
+      code: 'PROTOTYPE_LEGAL_SAFEGUARD',
+      error: 'Real-money bank payouts are disabled until Sri Lankan regulatory and payment-acquirer approvals are obtained.'
+    });
+  });
+
   app.get('/api/account/notifications', auth, (req, res) => {
     const rows = db
       .prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 30')
@@ -875,6 +1151,43 @@ export function createApp(db, realtime) {
       transactions: txs,
       pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) }
     });
+  });
+
+  app.get('/api/admin/withdrawals', auth, requirePermission(db, 'MONITOR_PAYMENTS'), (_req, res) => {
+    const rows = db
+      .prepare(`
+        SELECT w.*, u.email AS user_email, u.full_name AS user_name, b.bank_name, b.account_number_masked, b.branch_name
+        FROM withdrawals w
+        JOIN users u ON u.id = w.user_id
+        JOIN bank_accounts b ON b.id = w.bank_account_id
+        ORDER BY w.created_at DESC
+        LIMIT 100
+      `)
+      .all();
+    res.json({ withdrawals: rows });
+  });
+
+  app.patch('/api/admin/withdrawals/:id', auth, requirePermission(db, 'MONITOR_PAYMENTS'), (req, res) => {
+    const { status } = req.body || {};
+    if (!['SIMULATED_SETTLED', 'CANCELLED_DEMO'].includes(status)) {
+      return res.status(400).json({ error: 'Status must be SIMULATED_SETTLED or CANCELLED_DEMO.' });
+    }
+    const row = db.prepare('SELECT * FROM withdrawals WHERE id = ?').get(req.params.id);
+    if (!row) return res.status(404).json({ error: 'Withdrawal record not found.' });
+    if (row.status !== 'SIMULATED_REQUESTED') {
+      return res.status(400).json({ error: `Cannot update withdrawal from status ${row.status}.` });
+    }
+    const now = new Date().toISOString();
+    db.prepare('UPDATE withdrawals SET status = ?, processed_at = ? WHERE id = ?').run(status, now, row.id);
+    recordAuditLog(db, {
+      actor: req.user,
+      action: 'WITHDRAWAL_STATUS_UPDATED_DEMO',
+      entityType: 'WITHDRAWAL',
+      entityId: row.id,
+      details: { referenceCode: row.reference_code, previous: row.status, next: status, amount: row.amount },
+      ipAddress: req.ip
+    });
+    res.json({ ok: true, id: row.id, status, processedAt: now });
   });
 
   app.get('/api/admin/prizes', auth, requirePermission(db, 'MANAGE_PRIZES'), (_req, res) => {

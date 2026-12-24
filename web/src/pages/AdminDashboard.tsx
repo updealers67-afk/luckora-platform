@@ -80,6 +80,7 @@ export function AdminDashboard({
 
   const [usersList, setUsersList] = useState<UserProfile[]>([]);
   const [payments, setPayments] = useState<{ gatewayStatus: string; transactions: any[]; pagination?: PaginationMeta } | null>(null);
+  const [withdrawalsAdmin, setWithdrawalsAdmin] = useState<any[]>([]);
   const [paymentsPage, setPaymentsPage] = useState(1);
 
   const [prizes, setPrizes] = useState<any[]>([]);
@@ -135,8 +136,12 @@ export function AdminDashboard({
         const data = await apiFetch<{ users: UserProfile[] }>('/api/admin/users');
         setUsersList(data.users);
       } else if (module === 'payments') {
-        const data = await apiFetch<any>(`/api/admin/payments?page=${paymentsPage}&limit=20`);
+        const [data, wData] = await Promise.all([
+          apiFetch<any>(`/api/admin/payments?page=${paymentsPage}&limit=20`),
+          apiFetch<{ withdrawals: any[] }>('/api/admin/withdrawals')
+        ]);
         setPayments(data);
+        setWithdrawalsAdmin(wData.withdrawals || []);
       } else if (module === 'prizes') {
         const data = await apiFetch<{ prizes: any[] }>('/api/admin/prizes');
         setPrizes(data.prizes);
@@ -426,6 +431,21 @@ export function AdminDashboard({
       loadModuleData();
     } catch (err) {
       setModuleError(err instanceof Error ? err.message : 'RBAC update failed');
+    }
+  };
+
+  const handleWithdrawalAction = async (id: string, status: 'SIMULATED_SETTLED' | 'CANCELLED_DEMO') => {
+    setNotice(null);
+    setModuleError(null);
+    try {
+      await apiFetch(`/api/admin/withdrawals/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status })
+      });
+      setNotice(`Withdrawal updated to ${status} with immutable audit log.`);
+      loadModuleData();
+    } catch (err) {
+      setModuleError(err instanceof Error ? err.message : 'Withdrawal update failed');
     }
   };
 
@@ -899,6 +919,57 @@ export function AdminDashboard({
                   </div>
                 </div>
               )}
+            </div>
+
+            <div className="luxury-panel rounded-2xl p-5 sm:p-6 space-y-4">
+              <h2 className="font-display text-base font-bold">Simulated Bank Withdrawal Requests</h2>
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[660px] text-left text-xs">
+                  <thead className="text-[#A6A39B] uppercase border-b border-white/10">
+                    <tr>
+                      <th className="py-2 pr-4">Ref</th>
+                      <th className="py-2 pr-4">User</th>
+                      <th className="py-2 pr-4">Bank Account</th>
+                      <th className="py-2 pr-4 text-right">Amount</th>
+                      <th className="py-2 pr-4">Status</th>
+                      <th className="py-2">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/5 tabular-nums">
+                    {withdrawalsAdmin.map((w: any) => (
+                      <tr key={w.id}>
+                        <td className="py-2.5 pr-4 font-mono-code text-[#F2D99B]">{w.reference_code}</td>
+                        <td className="py-2.5 pr-4 text-[#A6A39B]">{w.user_email}</td>
+                        <td className="py-2.5 pr-4">
+                          {w.bank_name} <span className="font-mono-code text-[#A6A39B]">({w.account_number_masked})</span>
+                        </td>
+                        <td className="py-2.5 pr-4 text-right font-semibold">LKR {formatExactInt(w.amount)}</td>
+                        <td className="py-2.5 pr-4">{w.status}</td>
+                        <td className="py-2.5 flex gap-1.5">
+                          {w.status === 'SIMULATED_REQUESTED' && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleWithdrawalAction(w.id, 'SIMULATED_SETTLED')}
+                                className="min-h-[34px] px-2.5 rounded bg-[#35B879]/20 text-[#35B879] text-[10px] font-bold cursor-pointer"
+                              >
+                                Mark Settled (Demo)
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleWithdrawalAction(w.id, 'CANCELLED_DEMO')}
+                                className="min-h-[34px] px-2.5 rounded bg-red-500/15 text-red-200 text-[10px] font-bold cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
         )}

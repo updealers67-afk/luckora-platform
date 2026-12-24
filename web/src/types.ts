@@ -121,3 +121,60 @@ export interface SupportTicketItem {
   status: string;
   created_at: string;
 }
+
+export interface WalletSummary {
+  totalEarningsLkr: number;
+  withdrawnLkr: number;
+  pendingWithdrawalLkr: number;
+  availableBalanceLkr: number;
+  currency: string;
+  isDemo: boolean;
+  realPayoutsEnabled: boolean;
+}
+
+export interface EarningRecord {
+  id: string;
+  drawCode: string;
+  ticketCode: string;
+  tier: string;
+  amount: number;
+  currency: string;
+  status: string;
+  description: string;
+  createdAt: string;
+}
+
+export interface BankAccountItem {
+  id: string;
+  bankName: string;
+  accountHolderName: string;
+  accountNumberMasked: string;
+  accountNumberLast4: string;
+  branchName: string;
+  isDefault: boolean;
+  createdAt: string;
+}
+
+export interface WithdrawalRecord {
+  id: string;
+  bankAccountId: string;
+  bankName: string;
+  accountNumberMasked: string;
+  branchName: string;
+  amount: number;
+  currency: string;
+  withdrawalMode: string;
+  status: string;
+  referenceCode: string;
+  note: string;
+  isDemo: boolean;
+  createdAt: string;
+  processedAt: string | null;
+}
+
+export interface WalletSnapshot {
+  summary: WalletSummary;
+  earnings: EarningRecord[];
+  bankAccounts: BankAccountItem[];
+  withdrawals: WithdrawalRecord[];
+}

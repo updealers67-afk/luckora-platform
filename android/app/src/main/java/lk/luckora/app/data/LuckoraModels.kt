@@ -74,3 +74,34 @@ data class UserProfile(
     val kycStatus: String,
     val language: String
 )
+
+data class WalletSummary(
+    val totalEarningsLkr: Long,
+    val withdrawnLkr: Long,
+    val pendingWithdrawalLkr: Long,
+    val availableBalanceLkr: Long
+)
+
+data class BankAccountItem(
+    val id: String,
+    val bankName: String,
+    val accountHolderName: String,
+    val accountNumberMasked: String,
+    val branchName: String,
+    val isDefault: Boolean
+)
+
+data class WithdrawalRecord(
+    val id: String,
+    val bankName: String,
+    val accountNumberMasked: String,
+    val amount: Long,
+    val status: String,
+    val referenceCode: String
+)
+
+data class WalletSnapshot(
+    val summary: WalletSummary,
+    val bankAccounts: List<BankAccountItem>,
+    val withdrawals: List<WithdrawalRecord>
+)

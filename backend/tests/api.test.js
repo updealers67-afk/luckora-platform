@@ -324,3 +324,91 @@ test('LUCKORA rate limiter and strict CORS behavior', async (t) => {
   }
   assert.equal(hit429, true, 'Auth endpoint should enforce rate limit with HTTP 429');
 });
+
+test('LUCKORA wallet earnings, bank account options, idempotent withdrawal & safeguards', async (t) => {
+  const { server, baseUrl } = await startTestServer();
+  t.after(() => server.close());
+
+  const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'customer@luckora.lk', password: 'Luckora@2026' })
+  });
+  const { token: customerToken } = await loginRes.json();
+
+  // 1. Check initial wallet & earnings summary
+  const walletRes = await fetch(`${baseUrl}/api/account/wallet`, {
+    headers: { Authorization: `Bearer ${customerToken}` }
+  });
+  assert.equal(walletRes.status, 200);
+  const wallet = await walletRes.json();
+  assert.equal(wallet.summary.totalEarningsLkr, 12500);
+  assert.equal(wallet.summary.withdrawnLkr, 2500);
+  assert.equal(wallet.summary.availableBalanceLkr, 10000);
+  assert.equal(wallet.bankAccounts.length, 2);
+
+  // 2. Add new bank account & verify masked storage
+  const addBankRes = await fetch(`${baseUrl}/api/account/bank-accounts`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${customerToken}` },
+    body: JSON.stringify({
+      bankName: 'Hatton National Bank PLC',
+      accountHolderName: 'Kasun Perera',
+      accountNumber: '004123459876',
+      branchName: 'Colombo Fort',
+      isDefault: true
+    })
+  });
+  assert.equal(addBankRes.status, 201);
+  const afterAdd = await addBankRes.json();
+  assert.equal(afterAdd.bankAccounts.length, 3);
+  const newBank = afterAdd.bankAccounts.find((b) => b.accountNumberLast4 === '9876');
+  assert.ok(newBank);
+  assert.equal(newBank.accountNumberMasked, '**** **** 9876');
+  assert.equal(newBank.isDefault, true);
+
+  // 3. Idempotent simulated withdrawal (Rs. 2,000)
+  const wdrKey = 'idem-wdr-001';
+  const wdr1 = await fetch(`${baseUrl}/api/account/withdrawals`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${customerToken}`,
+      'Idempotency-Key': wdrKey
+    },
+    body: JSON.stringify({ bankAccountId: newBank.id, amount: 2000, simulatedAcknowledgement: true })
+  });
+  assert.equal(wdr1.status, 201);
+  const wdr1Data = await wdr1.json();
+  assert.equal(wdr1Data.summary.availableBalanceLkr, 8000);
+  assert.equal(wdr1Data.summary.pendingWithdrawalLkr, 2000);
+
+  // Duplicate retry with same Idempotency-Key does not double-deduct
+  const wdr2 = await fetch(`${baseUrl}/api/account/withdrawals`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${customerToken}`,
+      'Idempotency-Key': wdrKey
+    },
+    body: JSON.stringify({ bankAccountId: newBank.id, amount: 2000, simulatedAcknowledgement: true })
+  });
+  assert.equal(wdr2.status, 201);
+  const wdr2Data = await wdr2.json();
+  assert.equal(wdr2Data.idempotentReplay, true);
+  assert.equal(wdr2Data.summary.availableBalanceLkr, 8000);
+
+  // 4. Overdraft blocked & live payout safeguard 403
+  const overdraftRes = await fetch(`${baseUrl}/api/account/withdrawals`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${customerToken}` },
+    body: JSON.stringify({ bankAccountId: newBank.id, amount: 50000, simulatedAcknowledgement: true })
+  });
+  assert.equal(overdraftRes.status, 400);
+
+  const livePayoutRes = await fetch(`${baseUrl}/api/account/withdrawals/live-payout`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${customerToken}` }
+  });
+  assert.equal(livePayoutRes.status, 403);
+});

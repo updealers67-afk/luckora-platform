@@ -28,7 +28,8 @@ import {
   PrizeItem,
   SupportTicketItem,
   TransactionRecord,
-  UserProfile
+  UserProfile,
+  WalletSnapshot
 } from './types';
 import { BrandLogo, PrototypeDisclaimerBanner } from './components/BrandMark';
 import { HomePage } from './pages/HomePage';
@@ -86,6 +87,7 @@ export function App() {
 
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [supportTickets, setSupportTickets] = useState<SupportTicketItem[]>([]);
+  const [wallet, setWallet] = useState<WalletSnapshot | null>(null);
   const [notifOpen, setNotifOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [reserveOpen, setReserveOpen] = useState(false);
@@ -142,16 +144,18 @@ export function App() {
       setTransactionsPagination(null);
       setNotifications([]);
       setSupportTickets([]);
+      setWallet(null);
       return;
     }
     try {
       const me = await apiFetch<{ user: UserProfile }>('/api/account/me');
       setUser(me.user);
-      const [tktRes, txRes, ntfRes, supRes] = await Promise.all([
+      const [tktRes, txRes, ntfRes, supRes, walletRes] = await Promise.all([
         apiFetch<{ tickets: DigitalTicket[]; pagination: PaginationMeta }>(`/api/account/tickets?page=${tPage}&limit=12`),
         apiFetch<{ transactions: TransactionRecord[]; pagination: PaginationMeta }>(`/api/account/transactions?page=${txPage}&limit=15`),
         apiFetch<{ notifications: NotificationItem[] }>('/api/account/notifications'),
-        apiFetch<{ tickets: SupportTicketItem[] }>('/api/account/support')
+        apiFetch<{ tickets: SupportTicketItem[] }>('/api/account/support'),
+        apiFetch<WalletSnapshot>('/api/account/wallet')
       ]);
       setTickets(tktRes.tickets);
       setTicketsPagination(tktRes.pagination);
@@ -159,6 +163,7 @@ export function App() {
       setTransactionsPagination(txRes.pagination);
       setNotifications(ntfRes.notifications);
       setSupportTickets(supRes.tickets);
+      setWallet(walletRes);
     } catch (err: any) {
       if (err?.status === 401) {
         setStoredToken(null);
@@ -481,7 +486,9 @@ export function App() {
               transactionsPagination={transactionsPagination}
               notifications={notifications}
               supportTickets={supportTickets}
+              wallet={wallet}
               initialTab={route}
+              onWalletUpdated={(w) => setWallet(w)}
               onPageChangeTickets={(p) => {
                 setTicketsPage(p);
                 loadAccountData(p, transactionsPage);
@@ -499,6 +506,7 @@ export function App() {
                 setUser(null);
                 setTickets([]);
                 setTransactions([]);
+                setWallet(null);
               }}
               onRefreshAccount={() => loadAccountData()}
               onCounterUpdated={(c) => setCounter(c)}
