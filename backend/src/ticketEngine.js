@@ -50,13 +50,94 @@ export function getActiveDraw(db) {
   );
 }
 
-export function createAtomicReservation(db, { user, drawId, quantity, ipAddress }) {
-  if (!Number.isInteger(quantity) || quantity < 1 || quantity > 20) {
-    throw new Error('Quantity must be an integer between 1 and 20.');
+function getReservationTtlMinutes(db) {
+  const row = db.prepare("SELECT value FROM security_settings WHERE key = 'reservation_ttl_minutes'").get();
+  const parsed = Number(row?.value);
+  return Number.isFinite(parsed) && parsed >= 1 && parsed <= 120 ? parsed : 15;
+}
+
+export function releaseExpiredReservations(db) {
+  const nowIso = new Date().toISOString();
+  const expiredRows = db
+    .prepare(
+      `SELECT id, draw_id, quantity, user_id FROM reservations WHERE status = 'PENDING_SIMULATED' AND expires_at < ?`
+    )
+    .all(nowIso);
+
+  if (expiredRows.length === 0) {
+    return { expiredCount: 0, updatedSnapshots: [] };
   }
 
   db.exec('BEGIN IMMEDIATE');
   try {
+    const affectedDraws = new Set();
+    let expiredCount = 0;
+
+    for (const r of expiredRows) {
+      const updated = db
+        .prepare(`UPDATE reservations SET status = 'EXPIRED' WHERE id = ? AND status = 'PENDING_SIMULATED'`)
+        .run(r.id);
+      if (updated.changes === 0) continue;
+
+      expiredCount += 1;
+      affectedDraws.add(r.draw_id);
+      db.prepare(`UPDATE tickets SET status = 'EXPIRED' WHERE reservation_id = ? AND status = 'RESERVED'`).run(r.id);
+      db.prepare(`
+        UPDATE draws
+        SET reserved_count = MAX(0, reserved_count - ?),
+            last_updated_at = ?
+        WHERE id = ?
+      `).run(r.quantity, nowIso, r.draw_id);
+      db.prepare(`
+        UPDATE transactions
+        SET status = 'RELEASED_DEMO',
+            note = 'Simulated reservation expired after TTL window; hold released'
+        WHERE reservation_id = ? AND status = 'SIMULATED_PENDING'
+      `).run(r.id);
+
+      recordAuditLog(db, {
+        actor: null,
+        action: 'TICKET_RESERVATION_EXPIRED',
+        entityType: 'RESERVATION',
+        entityId: r.id,
+        details: { drawId: r.draw_id, quantity: r.quantity }
+      });
+    }
+
+    const updatedSnapshots = [];
+    for (const drawId of affectedDraws) {
+      const d = db.prepare('SELECT * FROM draws WHERE id = ?').get(drawId);
+      if (d) updatedSnapshots.push(buildDrawCounterSnapshot(d));
+    }
+
+    db.exec('COMMIT');
+    return { expiredCount, updatedSnapshots };
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+export function createAtomicReservation(db, { user, drawId, quantity, ipAddress, idempotencyKey }) {
+  if (!Number.isInteger(quantity) || quantity < 1 || quantity > 20) {
+    throw new Error('Quantity must be an integer between 1 and 20.');
+  }
+
+  // Sweep expired holds before reserving
+  releaseExpiredReservations(db);
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (idempotencyKey) {
+      const prior = db
+        .prepare('SELECT status_code, response_json FROM idempotency_keys WHERE key = ? AND user_id = ? AND endpoint = ?')
+        .get(idempotencyKey, user.id, 'RESERVE');
+      if (prior) {
+        db.exec('COMMIT');
+        return { ...JSON.parse(prior.response_json), idempotentReplay: true };
+      }
+    }
+
     const draw = db.prepare('SELECT * FROM draws WHERE id = ?').get(drawId);
     if (!draw) {
       throw new Error('Draw not found.');
@@ -70,9 +151,10 @@ export function createAtomicReservation(db, { user, drawId, quantity, ipAddress 
       throw new Error(`Insufficient unreserved inventory. Available to hold: ${availableForHold}`);
     }
 
+    const ttlMinutes = getReservationTtlMinutes(db);
     const now = new Date();
     const createdAt = now.toISOString();
-    const expiresAt = new Date(now.getTime() + 15 * 60 * 1000).toISOString();
+    const expiresAt = new Date(now.getTime() + ttlMinutes * 60 * 1000).toISOString();
     const reservationId = `res_${crypto.randomUUID().slice(0, 12)}`;
     const totalAmount = quantity * draw.ticket_price;
 
@@ -111,12 +193,16 @@ export function createAtomicReservation(db, { user, drawId, quantity, ipAddress 
           allocatedTickets.push({
             id: ticketId,
             drawId: draw.id,
+            drawCode: draw.draw_code,
+            reservationId,
             ticketCode: code,
             status: 'RESERVED',
             price: draw.ticket_price,
             qrPayload,
             verificationHash,
-            isDemo: true
+            isDemo: true,
+            issuedAt: null,
+            createdAt
           });
           inserted = true;
           break;
@@ -170,9 +256,7 @@ export function createAtomicReservation(db, { user, drawId, quantity, ipAddress 
     });
 
     const updatedDraw = db.prepare('SELECT * FROM draws WHERE id = ?').get(draw.id);
-    db.exec('COMMIT');
-
-    return {
+    const payload = {
       reservation: {
         id: reservationId,
         drawId: draw.id,
@@ -186,15 +270,35 @@ export function createAtomicReservation(db, { user, drawId, quantity, ipAddress 
       transactionRef: refCode,
       counter: buildDrawCounterSnapshot(updatedDraw)
     };
+
+    if (idempotencyKey) {
+      db.prepare(`
+        INSERT INTO idempotency_keys (key, user_id, endpoint, status_code, response_json, created_at)
+        VALUES (?, ?, 'RESERVE', 201, ?, ?)
+      `).run(idempotencyKey, user.id, JSON.stringify(payload), createdAt);
+    }
+
+    db.exec('COMMIT');
+    return payload;
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;
   }
 }
 
-export function confirmSimulatedReservation(db, { user, reservationId, ipAddress }) {
+export function confirmSimulatedReservation(db, { user, reservationId, ipAddress, idempotencyKey }) {
   db.exec('BEGIN IMMEDIATE');
   try {
+    if (idempotencyKey) {
+      const prior = db
+        .prepare('SELECT status_code, response_json FROM idempotency_keys WHERE key = ? AND user_id = ? AND endpoint = ?')
+        .get(idempotencyKey, user.id, 'CONFIRM_SIMULATED');
+      if (prior) {
+        db.exec('COMMIT');
+        return { ...JSON.parse(prior.response_json), idempotentReplay: true };
+      }
+    }
+
     const reservation = db.prepare('SELECT * FROM reservations WHERE id = ?').get(reservationId);
     if (!reservation) {
       throw new Error('Reservation not found.');
@@ -282,14 +386,22 @@ export function confirmSimulatedReservation(db, { user, reservationId, ipAddress
     });
 
     const updatedDraw = db.prepare('SELECT * FROM draws WHERE id = ?').get(draw.id);
-    db.exec('COMMIT');
-
-    return {
+    const payload = {
       reservationId: reservation.id,
       status: 'CONFIRMED_DEMO',
       tickets: issuedTickets,
       counter: buildDrawCounterSnapshot(updatedDraw)
     };
+
+    if (idempotencyKey) {
+      db.prepare(`
+        INSERT INTO idempotency_keys (key, user_id, endpoint, status_code, response_json, created_at)
+        VALUES (?, ?, 'CONFIRM_SIMULATED', 200, ?, ?)
+      `).run(idempotencyKey, user.id, JSON.stringify(payload), now);
+    }
+
+    db.exec('COMMIT');
+    return payload;
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;

@@ -1,6 +1,18 @@
 import crypto from 'node:crypto';
 
-const TOKEN_SECRET = process.env.LUCKORA_JWT_SECRET || 'luckora-prototype-review-secret-2026';
+function resolveTokenSecret() {
+  const configured = process.env.LUCKORA_JWT_SECRET;
+  if (configured && configured.length >= 32) {
+    return configured;
+  }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('FATAL: LUCKORA_JWT_SECRET must be set to at least 32 characters in production.');
+  }
+  // Ephemeral CSPRNG secret for local development / tests; never hardcode a static secret.
+  return crypto.randomBytes(32).toString('hex');
+}
+
+const TOKEN_SECRET = resolveTokenSecret();
 
 function base64UrlEncode(input) {
   return Buffer.from(input).toString('base64url');
@@ -52,7 +64,11 @@ export function requireAuth(db) {
     if (!payload) {
       return res.status(401).json({ error: 'Authentication required' });
     }
-    const user = db.prepare('SELECT id, full_name, email, phone, role, kyc_status, nic_or_passport_masked, language, privacy_marketing, privacy_analytics, is_active, created_at FROM users WHERE id = ?').get(payload.sub);
+    const user = db
+      .prepare(
+        'SELECT id, full_name, email, phone, role, kyc_status, nic_or_passport_masked, language, privacy_marketing, privacy_analytics, is_active, created_at FROM users WHERE id = ?'
+      )
+      .get(payload.sub);
     if (!user || !user.is_active) {
       return res.status(401).json({ error: 'Account inactive or unavailable' });
     }
@@ -69,7 +85,9 @@ export function requirePermission(db, permission) {
     if (req.user.role === 'CUSTOMER') {
       return res.status(403).json({ error: 'Admin privileges required' });
     }
-    const perm = db.prepare('SELECT allowed FROM role_permissions WHERE role = ? AND permission = ?').get(req.user.role, permission);
+    const perm = db
+      .prepare('SELECT allowed FROM role_permissions WHERE role = ? AND permission = ?')
+      .get(req.user.role, permission);
     if (!perm || perm.allowed !== 1) {
       return res.status(403).json({
         error: `Access denied: role ${req.user.role} lacks permission ${permission}`
@@ -98,4 +116,46 @@ export function recordAuditLog(db, { actor, action, entityType, entityId, detail
     now
   );
   return id;
+}
+
+export function createRateLimiter({ windowMs = 60_000, max = 30, keyPrefix = 'global' }) {
+  const hits = new Map();
+  const timer = setInterval(() => {
+    const cutoff = Date.now() - windowMs;
+    for (const [k, entry] of hits.entries()) {
+      if (entry.resetAt <= cutoff) hits.delete(k);
+    }
+  }, Math.max(30_000, windowMs));
+  if (timer.unref) timer.unref();
+
+  return (req, res, next) => {
+    const key = `${keyPrefix}:${req.ip || 'unknown'}`;
+    const now = Date.now();
+    const existing = hits.get(key);
+    if (!existing || existing.resetAt <= now) {
+      hits.set(key, { count: 1, resetAt: now + windowMs });
+      return next();
+    }
+    existing.count += 1;
+    if (existing.count > max) {
+      const retryAfterSec = Math.ceil((existing.resetAt - now) / 1000);
+      res.setHeader('Retry-After', String(retryAfterSec));
+      return res.status(429).json({
+        error: 'Too many requests. Please wait a moment and try again.'
+      });
+    }
+    next();
+  };
+}
+
+export function isValidEmail(email) {
+  return typeof email === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
+}
+
+export function isValidPhone(phone) {
+  return typeof phone === 'string' && /^[+\d\s()-]{7,20}$/.test(phone.trim());
+}
+
+export function isStrongPassword(password) {
+  return typeof password === 'string' && password.length >= 8 && password.length <= 128;
 }

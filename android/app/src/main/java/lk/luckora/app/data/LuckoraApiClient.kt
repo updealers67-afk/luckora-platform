@@ -12,13 +12,21 @@ import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
 import org.json.JSONObject
+import java.io.IOException
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 class LuckoraApiClient(
     private val baseUrl: String = BuildConfig.API_BASE_URL
 ) {
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
+    private val restClient = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .build()
+
+    private val sseClient = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
@@ -114,13 +122,18 @@ class LuckoraApiClient(
     }
 
     suspend fun reserveAndConfirmDemo(drawId: String, quantity: Int): CounterSnapshot = withContext(Dispatchers.IO) {
-        val res1 = postJson("/api/tickets/reserve", JSONObject().put("drawId", drawId).put("quantity", quantity))
+        val res1 = postJson(
+            "/api/tickets/reserve",
+            JSONObject().put("drawId", drawId).put("quantity", quantity),
+            idempotencyKey = UUID.randomUUID().toString()
+        )
         val reservationId = res1.getJSONObject("reservation").getString("id")
         val res2 = postJson(
             "/api/tickets/confirm-simulated",
             JSONObject()
                 .put("reservationId", reservationId)
-                .put("simulatedAcknowledgement", true)
+                .put("simulatedAcknowledgement", true),
+            idempotencyKey = UUID.randomUUID().toString()
         )
         parseCounter(res2.getJSONObject("counter"))
     }
@@ -135,7 +148,7 @@ class LuckoraApiClient(
         onStatusChanged: (Boolean) -> Unit
     ): EventSource {
         val req = Request.Builder().url("$baseUrl/api/stream/counter").build()
-        return EventSources.createFactory(client).newEventSource(
+        return EventSources.createFactory(sseClient).newEventSource(
             req,
             object : EventSourceListener() {
                 override fun onOpen(eventSource: EventSource, response: Response) {
@@ -156,24 +169,36 @@ class LuckoraApiClient(
     }
 
     private fun getJson(path: String): JSONObject {
-        val builder = Request.Builder().url("$baseUrl$path")
-        authToken?.let { builder.header("Authorization", "Bearer $it") }
-        client.newCall(builder.build()).execute().use { res ->
-            val raw = res.body?.string().orEmpty()
-            val json = if (raw.isNotBlank()) JSONObject(raw) else JSONObject()
-            if (!res.isSuccessful) {
-                throw IllegalStateException(json.optString("error", "Request failed (${res.code})"))
+        var attempt = 0
+        var lastErr: Exception? = null
+        while (attempt < 3) {
+            attempt += 1
+            val builder = Request.Builder().url("$baseUrl$path")
+            authToken?.let { builder.header("Authorization", "Bearer $it") }
+            try {
+                restClient.newCall(builder.build()).execute().use { res ->
+                    val raw = res.body?.string().orEmpty()
+                    val json = if (raw.isNotBlank()) JSONObject(raw) else JSONObject()
+                    if (!res.isSuccessful) {
+                        throw IllegalStateException(json.optString("error", "Request failed (${res.code})"))
+                    }
+                    return json
+                }
+            } catch (err: IOException) {
+                lastErr = err
+                if (attempt < 3) Thread.sleep(400L * attempt)
             }
-            return json
         }
+        throw lastErr ?: IOException("Network unavailable")
     }
 
-    private fun postJson(path: String, payload: JSONObject): JSONObject {
+    private fun postJson(path: String, payload: JSONObject, idempotencyKey: String? = null): JSONObject {
         val builder = Request.Builder()
             .url("$baseUrl$path")
             .post(payload.toString().toRequestBody(jsonMediaType))
         authToken?.let { builder.header("Authorization", "Bearer $it") }
-        client.newCall(builder.build()).execute().use { res ->
+        idempotencyKey?.let { builder.header("Idempotency-Key", it) }
+        restClient.newCall(builder.build()).execute().use { res ->
             val raw = res.body?.string().orEmpty()
             val json = if (raw.isNotBlank()) JSONObject(raw) else JSONObject()
             if (!res.isSuccessful) {

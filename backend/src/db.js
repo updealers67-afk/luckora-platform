@@ -196,14 +196,40 @@ export function createDatabase(dbPath) {
       PRIMARY KEY (role, permission)
     );
 
+    CREATE TABLE IF NOT EXISTS idempotency_keys (
+      key TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      endpoint TEXT NOT NULL,
+      status_code INTEGER NOT NULL,
+      response_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (key, user_id, endpoint)
+    );
+
     CREATE INDEX IF NOT EXISTS idx_tickets_user ON tickets(user_id);
+    CREATE INDEX IF NOT EXISTS idx_tickets_user_created ON tickets(user_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_tickets_draw ON tickets(draw_id);
+    CREATE INDEX IF NOT EXISTS idx_tickets_res ON tickets(reservation_id);
     CREATE INDEX IF NOT EXISTS idx_reservations_draw_status ON reservations(draw_id, status);
+    CREATE INDEX IF NOT EXISTS idx_reservations_status_exp ON reservations(status, expires_at);
+    CREATE INDEX IF NOT EXISTS idx_tx_user_created ON transactions(user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_notif_user_created ON notifications(user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_draws_date ON draws(draw_date DESC, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
   `);
 
   seedInitialData(db);
   return db;
+}
+
+export function createDatabaseBackup(db, backupDir) {
+  const targetDir = backupDir || path.join(__dirname, '..', 'backups');
+  fs.mkdirSync(targetDir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const destFile = path.join(targetDir, `luckora-backup-${stamp}.db`);
+  const escaped = destFile.replace(/'/g, "''");
+  db.exec(`VACUUM INTO '${escaped}';`);
+  return destFile;
 }
 
 function seedInitialData(db) {
@@ -315,8 +341,9 @@ function seedInitialData(db) {
     INSERT INTO reservations (id, draw_id, user_id, quantity, total_amount, status, expires_at, created_at, confirmed_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
+  const demoHoldExpiry = new Date(Date.now() + 15 * 60 * 1000).toISOString();
   insertRes.run(res1Id, todayDrawId, customerId, 3, 120, 'CONFIRMED_DEMO', '2026-12-05T13:30:00.000Z', '2026-12-05T08:15:00.000Z', '2026-12-05T08:16:00.000Z');
-  insertRes.run(res2Id, todayDrawId, customerId, 1, 40, 'PENDING_SIMULATED', '2026-12-05T19:30:00.000Z', '2026-12-05T12:45:00.000Z', null);
+  insertRes.run(res2Id, todayDrawId, customerId, 1, 40, 'PENDING_SIMULATED', demoHoldExpiry, now, null);
 
   const insertTicket = db.prepare(`
     INSERT INTO tickets (id, draw_id, user_id, reservation_id, ticket_code, status, price, qr_payload, verification_hash, is_demo, issued_at, created_at)

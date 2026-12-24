@@ -1,18 +1,29 @@
 import express from 'express';
 import cors from 'cors';
+import compression from 'compression';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import QRCode from 'qrcode';
-import { hashPassword, verifyPassword } from './db.js';
-import { signToken, requireAuth, requirePermission, recordAuditLog } from './auth.js';
+import { hashPassword, verifyPassword, createDatabaseBackup } from './db.js';
+import {
+  signToken,
+  requireAuth,
+  requirePermission,
+  recordAuditLog,
+  createRateLimiter,
+  isValidEmail,
+  isValidPhone,
+  isStrongPassword
+} from './auth.js';
 import {
   buildDrawCounterSnapshot,
   getActiveDraw,
   createAtomicReservation,
   confirmSimulatedReservation,
-  releaseReservation
+  releaseReservation,
+  releaseExpiredReservations
 } from './ticketEngine.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -37,12 +48,81 @@ function sanitizeUser(user) {
   };
 }
 
+function parsePagination(query, defaultLimit = 20, maxLimit = 100) {
+  const page = Math.max(1, Number.parseInt(String(query.page || '1'), 10) || 1);
+  const limit = Math.min(maxLimit, Math.max(1, Number.parseInt(String(query.limit || String(defaultLimit)), 10) || defaultLimit));
+  const offset = (page - 1) * limit;
+  return { page, limit, offset };
+}
+
+function escapeCsvCell(val) {
+  const str = String(val ?? '');
+  const guarded = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  return `"${guarded.replace(/"/g, '""')}"`;
+}
+
+function buildCorsMiddleware() {
+  const raw = process.env.ALLOWED_ORIGINS || '';
+  const allowList = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  return cors({
+    origin(origin, callback) {
+      // Allow non-browser / mobile native / same-origin requests without Origin header
+      if (!origin) return callback(null, true);
+      if (allowList.length > 0) {
+        if (allowList.includes(origin)) return callback(null, true);
+        return callback(new Error('Origin not permitted by CORS policy'));
+      }
+      // In non-production without explicit ALLOWED_ORIGINS, allow local dev origins cleanly
+      if (process.env.NODE_ENV !== 'production') {
+        return callback(null, true);
+      }
+      return callback(new Error('CORS origin allowlist is required in production'));
+    },
+    methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key'],
+    maxAge: 600
+  });
+}
+
 export function createApp(db, realtime) {
   const app = express();
-  app.use(cors());
-  app.use(express.json());
+  app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+
+  // Security headers
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (process.env.NODE_ENV === 'production') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    if (req.path.startsWith('/api/account') || req.path.startsWith('/api/admin') || req.path.startsWith('/api/auth')) {
+      res.setHeader('Cache-Control', 'no-store');
+    }
+    next();
+  });
+
+  app.use(buildCorsMiddleware());
+  app.use(
+    compression({
+      filter(req, res) {
+        if (req.path === '/api/stream/counter') return false;
+        return compression.filter(req, res);
+      }
+    })
+  );
+  app.use(express.json({ limit: '64kb' }));
 
   const auth = requireAuth(db);
+  const authRateLimit = createRateLimiter({ windowMs: 15 * 60_000, max: 30, keyPrefix: 'auth' });
+  const writeRateLimit = createRateLimiter({ windowMs: 60_000, max: 40, keyPrefix: 'write' });
+  const verifyRateLimit = createRateLimiter({ windowMs: 60_000, max: 60, keyPrefix: 'verify' });
 
   // Health & Legal Prototype Safeguards
   app.get('/api/health', (_req, res) => {
@@ -65,6 +145,11 @@ export function createApp(db, realtime) {
 
   // Public Draw & Exact Counter Endpoints
   app.get('/api/draws/today', (_req, res) => {
+    const sweep = releaseExpiredReservations(db);
+    for (const snap of sweep.updatedSnapshots) {
+      realtime.broadcastCounter(snap);
+    }
+
     const activeDraw = getActiveDraw(db);
     if (!activeDraw) {
       return res.status(404).json({ error: 'No active draw available' });
@@ -98,14 +183,19 @@ export function createApp(db, realtime) {
     });
   });
 
-  app.get('/api/stream/counter', (req, res) => {
+  app.get('/api/stream/counter', (_req, res) => {
     const activeDraw = getActiveDraw(db);
     const snapshot = activeDraw ? buildDrawCounterSnapshot(activeDraw) : null;
     realtime.addSseClient(res, snapshot);
   });
 
-  // Public Verified Results (only VERIFIED_DEMO results)
-  app.get('/api/results', (_req, res) => {
+  // Public Verified Results (only VERIFIED_DEMO results, paginated)
+  app.get('/api/results', (req, res) => {
+    const { page, limit, offset } = parsePagination(req.query, 20, 100);
+    const total = db
+      .prepare("SELECT COUNT(*) AS cnt FROM draw_results WHERE verification_status = 'VERIFIED_DEMO'")
+      .get().cnt;
+
     const rows = db
       .prepare(`
         SELECT r.*, d.draw_code, d.title AS draw_title, d.draw_date, d.draw_time, d.total_capacity, d.confirmed_issued_count
@@ -113,8 +203,9 @@ export function createApp(db, realtime) {
         JOIN draws d ON d.id = r.draw_id
         WHERE r.verification_status = 'VERIFIED_DEMO'
         ORDER BY d.draw_date DESC, r.published_at DESC
+        LIMIT ? OFFSET ?
       `)
-      .all();
+      .all(limit, offset);
 
     res.json({
       results: rows.map((row) => ({
@@ -132,12 +223,13 @@ export function createApp(db, realtime) {
         verifiedBy: row.verified_by,
         isDemo: Boolean(row.is_demo)
       })),
+      pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
       disclaimer: 'All displayed results are simulated demonstration records and do not represent official lottery outcomes.'
     });
   });
 
   // QR & 6-Char Ticket Verification
-  app.get('/api/tickets/verify/:code', (req, res) => {
+  app.get('/api/tickets/verify/:code', verifyRateLimit, (req, res) => {
     const code = String(req.params.code || '').trim().toUpperCase();
     const drawId = req.query.drawId ? String(req.query.drawId) : null;
 
@@ -217,6 +309,7 @@ export function createApp(db, realtime) {
         color: { dark: '#D8B66D', light: '#0B0C10' }
       });
       res.setHeader('Content-Type', 'image/svg+xml');
+      res.setHeader('Cache-Control', 'public, max-age=3600');
       res.send(svg);
     } catch {
       res.status(500).send('QR generation failed');
@@ -224,12 +317,26 @@ export function createApp(db, realtime) {
   });
 
   // Authentication
-  app.post('/api/auth/register', (req, res) => {
+  app.post('/api/auth/register', authRateLimit, (req, res) => {
     const { fullName, email, phone, password } = req.body || {};
-    if (!fullName || !email || !phone || !password || String(password).length < 6) {
-      return res.status(400).json({ error: 'Full name, email, phone, and password (min 6 chars) are required.' });
+    const cleanName = String(fullName || '').trim();
+    const normalizedEmail = String(email || '').trim().toLowerCase();
+    const cleanPhone = String(phone || '').trim();
+    const rawPassword = String(password || '');
+
+    if (cleanName.length < 2 || cleanName.length > 80) {
+      return res.status(400).json({ error: 'Full name must be between 2 and 80 characters.' });
     }
-    const normalizedEmail = String(email).trim().toLowerCase();
+    if (!isValidEmail(normalizedEmail)) {
+      return res.status(400).json({ error: 'Please provide a valid email address.' });
+    }
+    if (!isValidPhone(cleanPhone)) {
+      return res.status(400).json({ error: 'Please provide a valid phone number.' });
+    }
+    if (!isStrongPassword(rawPassword)) {
+      return res.status(400).json({ error: 'Password must be between 8 and 128 characters.' });
+    }
+
     const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(normalizedEmail);
     if (existing) {
       return res.status(409).json({ error: 'An account with this email already exists.' });
@@ -240,7 +347,7 @@ export function createApp(db, realtime) {
     db.prepare(`
       INSERT INTO users (id, full_name, email, phone, password_hash, role, kyc_status, language, created_at)
       VALUES (?, ?, ?, ?, ?, 'CUSTOMER', 'UNVERIFIED', 'en', ?)
-    `).run(userId, String(fullName).trim(), normalizedEmail, String(phone).trim(), hashPassword(String(password)), now);
+    `).run(userId, cleanName, normalizedEmail, cleanPhone, hashPassword(rawPassword), now);
 
     db.prepare(`
       INSERT INTO notifications (id, user_id, title, message, category, is_read, created_at)
@@ -248,11 +355,20 @@ export function createApp(db, realtime) {
     `).run(`ntf_${crypto.randomUUID().slice(0, 12)}`, userId, now);
 
     const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+    recordAuditLog(db, {
+      actor: user,
+      action: 'CUSTOMER_REGISTERED',
+      entityType: 'USER',
+      entityId: userId,
+      details: { email: normalizedEmail },
+      ipAddress: req.ip
+    });
+
     const token = signToken({ sub: user.id, role: user.role, email: user.email });
     res.status(201).json({ token, user: sanitizeUser(user) });
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', authRateLimit, (req, res) => {
     const { email, password } = req.body || {};
     if (!email || !password) {
       return res.status(400).json({ error: 'Email and password are required.' });
@@ -275,6 +391,14 @@ export function createApp(db, realtime) {
 
   app.patch('/api/account/me', auth, (req, res) => {
     const { fullName, phone, language, privacyMarketing, privacyAnalytics } = req.body || {};
+    const cleanName = fullName !== undefined ? String(fullName).trim() : null;
+    const cleanPhone = phone !== undefined ? String(phone).trim() : null;
+    if (cleanName !== null && (cleanName.length < 2 || cleanName.length > 80)) {
+      return res.status(400).json({ error: 'Full name must be between 2 and 80 characters.' });
+    }
+    if (cleanPhone !== null && !isValidPhone(cleanPhone)) {
+      return res.status(400).json({ error: 'Invalid phone format.' });
+    }
     const nextLang = ['en', 'si', 'ta'].includes(language) ? language : req.user.language;
     db.prepare(`
       UPDATE users
@@ -285,8 +409,8 @@ export function createApp(db, realtime) {
           privacy_analytics = COALESCE(?, privacy_analytics)
       WHERE id = ?
     `).run(
-      fullName ? String(fullName).trim() : null,
-      phone ? String(phone).trim() : null,
+      cleanName,
+      cleanPhone,
       nextLang,
       typeof privacyMarketing === 'boolean' ? (privacyMarketing ? 1 : 0) : null,
       typeof privacyAnalytics === 'boolean' ? (privacyAnalytics ? 1 : 0) : null,
@@ -296,11 +420,11 @@ export function createApp(db, realtime) {
     res.json({ user: sanitizeUser(updated) });
   });
 
-  app.post('/api/account/kyc', auth, (req, res) => {
+  app.post('/api/account/kyc', auth, writeRateLimit, (req, res) => {
     const { documentNumber } = req.body || {};
     const raw = String(documentNumber || '').trim();
-    if (raw.length < 6) {
-      return res.status(400).json({ error: 'Enter a valid NIC or Passport reference for simulated KYC review.' });
+    if (raw.length < 6 || raw.length > 24 || !/^[A-Za-z0-9-]+$/.test(raw)) {
+      return res.status(400).json({ error: 'Enter a valid NIC or Passport reference (6–24 alphanumeric chars).' });
     }
     const masked = `${raw.slice(0, 4)}****${raw.slice(-3)}`;
     db.prepare(`
@@ -319,15 +443,22 @@ export function createApp(db, realtime) {
   });
 
   app.get('/api/account/tickets', auth, (req, res) => {
+    const { page, limit, offset } = parsePagination(req.query, 12, 50);
+    const statusFilter = String(req.query.status || '').trim();
+    const total = db
+      .prepare(`SELECT COUNT(*) AS cnt FROM tickets WHERE user_id = ? AND (? = '' OR status = ?)`)
+      .get(req.user.id, statusFilter, statusFilter).cnt;
+
     const tickets = db
       .prepare(`
         SELECT t.*, d.draw_code, d.draw_date, d.draw_time, d.title AS draw_title, d.status AS draw_status
         FROM tickets t
         JOIN draws d ON d.id = t.draw_id
-        WHERE t.user_id = ?
+        WHERE t.user_id = ? AND (? = '' OR t.status = ?)
         ORDER BY t.created_at DESC
+        LIMIT ? OFFSET ?
       `)
-      .all(req.user.id);
+      .all(req.user.id, statusFilter, statusFilter, limit, offset);
 
     res.json({
       tickets: tickets.map((t) => ({
@@ -347,11 +478,15 @@ export function createApp(db, realtime) {
         isDemo: Boolean(t.is_demo),
         issuedAt: t.issued_at,
         createdAt: t.created_at
-      }))
+      })),
+      pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) }
     });
   });
 
   app.get('/api/account/transactions', auth, (req, res) => {
+    const { page, limit, offset } = parsePagination(req.query, 15, 50);
+    const total = db.prepare('SELECT COUNT(*) AS cnt FROM transactions WHERE user_id = ?').get(req.user.id).cnt;
+
     const rows = db
       .prepare(`
         SELECT tx.*, d.draw_code
@@ -359,8 +494,9 @@ export function createApp(db, realtime) {
         JOIN draws d ON d.id = tx.draw_id
         WHERE tx.user_id = ?
         ORDER BY tx.created_at DESC
+        LIMIT ? OFFSET ?
       `)
-      .all(req.user.id);
+      .all(req.user.id, limit, offset);
 
     res.json({
       transactions: rows.map((tx) => ({
@@ -375,7 +511,8 @@ export function createApp(db, realtime) {
         referenceCode: tx.reference_code,
         note: tx.note,
         createdAt: tx.created_at
-      }))
+      })),
+      pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) }
     });
   });
 
@@ -402,30 +539,39 @@ export function createApp(db, realtime) {
 
   app.get('/api/account/support', auth, (req, res) => {
     const rows = db
-      .prepare('SELECT * FROM support_tickets WHERE user_id = ? ORDER BY created_at DESC')
+      .prepare('SELECT * FROM support_tickets WHERE user_id = ? ORDER BY created_at DESC LIMIT 50')
       .all(req.user.id);
     res.json({ tickets: rows });
   });
 
-  app.post('/api/account/support', auth, (req, res) => {
-    const { subject, message } = req.body || {};
-    if (!subject || !message) {
-      return res.status(400).json({ error: 'Subject and message are required.' });
+  app.post('/api/account/support', auth, writeRateLimit, (req, res) => {
+    const cleanSubject = String(req.body?.subject || '').trim();
+    const cleanMessage = String(req.body?.message || '').trim();
+    if (cleanSubject.length < 3 || cleanSubject.length > 120) {
+      return res.status(400).json({ error: 'Subject must be between 3 and 120 characters.' });
+    }
+    if (cleanMessage.length < 10 || cleanMessage.length > 2000) {
+      return res.status(400).json({ error: 'Message must be between 10 and 2,000 characters.' });
     }
     const id = `sup_${crypto.randomUUID().slice(0, 12)}`;
     const now = new Date().toISOString();
     db.prepare(`
       INSERT INTO support_tickets (id, user_id, subject, message, status, created_at)
       VALUES (?, ?, ?, ?, 'OPEN', ?)
-    `).run(id, req.user.id, String(subject).trim(), String(message).trim(), now);
-    res.status(201).json({ id, subject, message, status: 'OPEN', createdAt: now });
+    `).run(id, req.user.id, cleanSubject, cleanMessage, now);
+    res.status(201).json({ id, subject: cleanSubject, message: cleanMessage, status: 'OPEN', createdAt: now });
   });
 
-  // Ticket Reservation & Simulated Issuance (Prototype Only)
-  app.post('/api/tickets/reserve', auth, (req, res) => {
+  // Ticket Reservation & Simulated Issuance (Prototype Only + Idempotency Protected)
+  app.post('/api/tickets/reserve', auth, writeRateLimit, (req, res) => {
     const { drawId, quantity } = req.body || {};
+    const idempotencyKey = req.get('Idempotency-Key')?.trim() || null;
+    if (idempotencyKey && idempotencyKey.length > 100) {
+      return res.status(400).json({ error: 'Invalid Idempotency-Key header.' });
+    }
+
     const targetDraw = drawId
-      ? db.prepare('SELECT id FROM draws WHERE id = ?').get(drawId)
+      ? db.prepare('SELECT id FROM draws WHERE id = ?').get(String(drawId))
       : getActiveDraw(db);
     if (!targetDraw) {
       return res.status(404).json({ error: 'Active draw not found.' });
@@ -435,37 +581,50 @@ export function createApp(db, realtime) {
         user: req.user,
         drawId: targetDraw.id,
         quantity: Number(quantity || 1),
-        ipAddress: req.ip
+        ipAddress: req.ip,
+        idempotencyKey
       });
-      realtime.broadcastCounter(result.counter);
+      if (!result.idempotentReplay) {
+        realtime.broadcastCounter(result.counter);
+      }
       res.status(201).json(result);
     } catch (err) {
       res.status(400).json({ error: err.message });
     }
   });
 
-  app.post('/api/tickets/confirm-simulated', auth, (req, res) => {
+  app.post('/api/tickets/confirm-simulated', auth, writeRateLimit, (req, res) => {
     const { reservationId, simulatedAcknowledgement } = req.body || {};
+    const idempotencyKey = req.get('Idempotency-Key')?.trim() || null;
     if (simulatedAcknowledgement !== true) {
       return res.status(400).json({
         error: 'Explicit prototype acknowledgement is required. Real-money payments are disabled.'
       });
     }
+    if (!reservationId || typeof reservationId !== 'string') {
+      return res.status(400).json({ error: 'Reservation ID is required.' });
+    }
     try {
       const result = confirmSimulatedReservation(db, {
         user: req.user,
         reservationId,
-        ipAddress: req.ip
+        ipAddress: req.ip,
+        idempotencyKey
       });
-      realtime.broadcastCounter(result.counter);
+      if (!result.idempotentReplay) {
+        realtime.broadcastCounter(result.counter);
+      }
       res.json(result);
     } catch (err) {
       res.status(400).json({ error: err.message });
     }
   });
 
-  app.post('/api/tickets/release', auth, (req, res) => {
+  app.post('/api/tickets/release', auth, writeRateLimit, (req, res) => {
     const { reservationId } = req.body || {};
+    if (!reservationId || typeof reservationId !== 'string') {
+      return res.status(400).json({ error: 'Reservation ID is required.' });
+    }
     try {
       const result = releaseReservation(db, {
         user: req.user,
@@ -497,7 +656,12 @@ export function createApp(db, realtime) {
 
   // Admin Dashboard Endpoints (Strict RBAC + Immutable Audit Trail)
   app.get('/api/admin/analytics', auth, requirePermission(db, 'VIEW_ANALYTICS'), (_req, res) => {
-    const draws = db.prepare('SELECT * FROM draws ORDER BY draw_date DESC').all();
+    const sweep = releaseExpiredReservations(db);
+    for (const snap of sweep.updatedSnapshots) {
+      realtime.broadcastCounter(snap);
+    }
+
+    const draws = db.prepare('SELECT * FROM draws ORDER BY draw_date DESC, created_at DESC').all();
     const activeDraw = getActiveDraw(db);
     const totalUsers = db.prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'CUSTOMER'").get().cnt;
     const pendingKyc = db.prepare("SELECT COUNT(*) AS cnt FROM users WHERE kyc_status = 'PENDING_REVIEW'").get().cnt;
@@ -529,34 +693,64 @@ export function createApp(db, realtime) {
 
   app.post('/api/admin/draws', auth, requirePermission(db, 'MANAGE_DRAWS'), (req, res) => {
     const { drawCode, title, drawDate, drawTime, ticketPrice = 40, totalCapacity = 500000, status = 'UPCOMING' } = req.body || {};
-    if (!drawCode || !title || !drawDate || !drawTime) {
+    const cleanCode = String(drawCode || '').trim().toUpperCase();
+    const cleanTitle = String(title || '').trim();
+    const cleanDate = String(drawDate || '').trim();
+    const cleanTime = String(drawTime || '').trim();
+    const parsedPrice = Number(ticketPrice);
+    const parsedCapacity = Number(totalCapacity);
+
+    if (!cleanCode || !cleanTitle || !cleanDate || !cleanTime) {
       return res.status(400).json({ error: 'drawCode, title, drawDate, and drawTime are required.' });
+    }
+    if (!Number.isInteger(parsedPrice) || parsedPrice < 10 || parsedPrice > 10000) {
+      return res.status(400).json({ error: 'Ticket price must be an integer between Rs. 10 and Rs. 10,000.' });
+    }
+    if (!Number.isInteger(parsedCapacity) || parsedCapacity < 100 || parsedCapacity > 10_000_000) {
+      return res.status(400).json({ error: 'Total capacity must be an integer between 100 and 10,000,000.' });
     }
     const validStatuses = ['UPCOMING', 'OPEN', 'LIMITED', 'SOLD OUT', 'CLOSED', 'COMPLETED'];
     if (!validStatuses.includes(status)) {
       return res.status(400).json({ error: 'Invalid draw status label.' });
     }
+
+    const existingCode = db.prepare('SELECT id FROM draws WHERE draw_code = ?').get(cleanCode);
+    if (existingCode) {
+      return res.status(409).json({ error: `Draw code ${cleanCode} already exists.` });
+    }
+
     const id = `draw_${crypto.randomUUID().slice(0, 10)}`;
     const now = new Date().toISOString();
+    db.exec('BEGIN IMMEDIATE');
     try {
       db.prepare(`
         INSERT INTO draws (id, draw_code, title, draw_date, draw_time, ticket_price, total_capacity, confirmed_issued_count, reserved_count, status, is_demo, last_updated_at, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, 1, ?, ?)
-      `).run(id, String(drawCode).trim(), String(title).trim(), drawDate, drawTime, Number(ticketPrice), Number(totalCapacity), status, now, now);
+      `).run(id, cleanCode, cleanTitle, cleanDate, cleanTime, parsedPrice, parsedCapacity, status, now, now);
+
+      const insertPrize = db.prepare(`
+        INSERT INTO prizes (id, draw_id, tier, tier_label, title, subtitle, description, display_value, approval_status, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_LEGAL_APPROVAL', ?)
+      `);
+      insertPrize.run(`prz_${crypto.randomUUID().slice(0, 8)}`, id, 'FIRST', 'FIRST PRIZE', 'Grand Prize', 'Primary Draw Match', 'Pending Sri Lankan statutory licensing & prize valuation approval.', 'Pending Legal Approval (Simulated Tier I)', now);
+      insertPrize.run(`prz_${crypto.randomUUID().slice(0, 8)}`, id, 'SECOND', 'SECOND PRIZE', 'Special Prize', 'Secondary Draw Match', 'Pending regulatory sign-off before publication.', 'Pending Legal Approval (Simulated Tier II)', now);
+      insertPrize.run(`prz_${crypto.randomUUID().slice(0, 8)}`, id, 'THIRD', 'THIRD PRIZE', 'Third Prize', 'Tertiary Draw Match', 'Pending regulatory sign-off before publication.', 'Pending Legal Approval (Simulated Tier III)', now);
 
       recordAuditLog(db, {
         actor: req.user,
         action: 'DRAW_CREATED',
         entityType: 'DRAW',
         entityId: id,
-        details: { drawCode, totalCapacity, status },
+        details: { drawCode: cleanCode, totalCapacity: parsedCapacity, ticketPrice: parsedPrice, status },
         ipAddress: req.ip
       });
+      db.exec('COMMIT');
 
       const created = db.prepare('SELECT * FROM draws WHERE id = ?').get(id);
       res.status(201).json({ draw: buildDrawCounterSnapshot(created) });
-    } catch (err) {
-      res.status(400).json({ error: err.message });
+    } catch {
+      db.exec('ROLLBACK');
+      res.status(400).json({ error: 'Unable to create draw with the supplied parameters.' });
     }
   });
 
@@ -568,6 +762,10 @@ export function createApp(db, realtime) {
     }
     const draw = db.prepare('SELECT * FROM draws WHERE id = ?').get(req.params.id);
     if (!draw) return res.status(404).json({ error: 'Draw not found.' });
+
+    if (draw.status === 'COMPLETED' && status !== 'COMPLETED') {
+      return res.status(400).json({ error: 'Completed draws cannot be reopened to protect result integrity.' });
+    }
 
     const now = new Date().toISOString();
     db.prepare('UPDATE draws SET status = ?, last_updated_at = ? WHERE id = ?').run(status, now, draw.id);
@@ -587,8 +785,20 @@ export function createApp(db, realtime) {
   });
 
   app.get('/api/admin/tickets', auth, requirePermission(db, 'MANAGE_TICKETS'), (req, res) => {
+    const { page, limit, offset } = parsePagination(req.query, 25, 100);
     const search = String(req.query.q || '').trim().toUpperCase();
     const status = String(req.query.status || '').trim();
+
+    const total = db
+      .prepare(`
+        SELECT COUNT(*) AS cnt
+        FROM tickets t
+        JOIN users u ON u.id = t.user_id
+        WHERE (? = '' OR t.ticket_code LIKE ? OR t.id LIKE ? OR u.email LIKE ?)
+          AND (? = '' OR t.status = ?)
+      `)
+      .get(search, `%${search}%`, `%${search}%`, `%${search.toLowerCase()}%`, status, status).cnt;
+
     const rows = db
       .prepare(`
         SELECT t.*, d.draw_code, u.email AS user_email, u.full_name AS user_name
@@ -598,9 +808,9 @@ export function createApp(db, realtime) {
         WHERE (? = '' OR t.ticket_code LIKE ? OR t.id LIKE ? OR u.email LIKE ?)
           AND (? = '' OR t.status = ?)
         ORDER BY t.created_at DESC
-        LIMIT 100
+        LIMIT ? OFFSET ?
       `)
-      .all(search, `%${search}%`, `%${search}%`, `%${search.toLowerCase()}%`, status, status);
+      .all(search, `%${search}%`, `%${search}%`, `%${search.toLowerCase()}%`, status, status, limit, offset);
 
     const reservations = db
       .prepare(`
@@ -613,11 +823,15 @@ export function createApp(db, realtime) {
       `)
       .all();
 
-    res.json({ tickets: rows, reservations });
+    res.json({
+      tickets: rows,
+      reservations,
+      pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) }
+    });
   });
 
   app.get('/api/admin/users', auth, requirePermission(db, 'MANAGE_USERS'), (_req, res) => {
-    const users = db.prepare('SELECT * FROM users ORDER BY created_at DESC').all();
+    const users = db.prepare('SELECT * FROM users ORDER BY created_at DESC LIMIT 200').all();
     res.json({ users: users.map(sanitizeUser) });
   });
 
@@ -642,7 +856,10 @@ export function createApp(db, realtime) {
     res.json({ user: sanitizeUser(updated) });
   });
 
-  app.get('/api/admin/payments', auth, requirePermission(db, 'MONITOR_PAYMENTS'), (_req, res) => {
+  app.get('/api/admin/payments', auth, requirePermission(db, 'MONITOR_PAYMENTS'), (req, res) => {
+    const { page, limit, offset } = parsePagination(req.query, 25, 100);
+    const total = db.prepare('SELECT COUNT(*) AS cnt FROM transactions').get().cnt;
+
     const txs = db
       .prepare(`
         SELECT tx.*, d.draw_code, u.email AS user_email
@@ -650,12 +867,13 @@ export function createApp(db, realtime) {
         JOIN draws d ON d.id = tx.draw_id
         JOIN users u ON u.id = tx.user_id
         ORDER BY tx.created_at DESC
-        LIMIT 100
+        LIMIT ? OFFSET ?
       `)
-      .all();
+      .all(limit, offset);
     res.json({
       gatewayStatus: 'DISABLED_PENDING_REGULATORY_APPROVAL',
-      transactions: txs
+      transactions: txs,
+      pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) }
     });
   });
 
@@ -673,6 +891,11 @@ export function createApp(db, realtime) {
 
   app.patch('/api/admin/prizes/:id', auth, requirePermission(db, 'MANAGE_PRIZES'), (req, res) => {
     const { title, subtitle, description, displayValue, approvalStatus } = req.body || {};
+    const validApproval = ['PENDING_LEGAL_APPROVAL', 'APPROVED_DEMO', 'DRAFT_CONCEPT'];
+    if (approvalStatus !== undefined && !validApproval.includes(approvalStatus)) {
+      return res.status(400).json({ error: 'Invalid prize approval status.' });
+    }
+
     const prize = db.prepare('SELECT * FROM prizes WHERE id = ?').get(req.params.id);
     if (!prize) return res.status(404).json({ error: 'Prize not found.' });
 
@@ -686,7 +909,15 @@ export function createApp(db, realtime) {
           approval_status = COALESCE(?, approval_status),
           updated_at = ?
       WHERE id = ?
-    `).run(title || null, subtitle || null, description || null, displayValue || null, approvalStatus || null, now, prize.id);
+    `).run(
+      title ? String(title).trim() : null,
+      subtitle ? String(subtitle).trim() : null,
+      description ? String(description).trim() : null,
+      displayValue ? String(displayValue).trim() : null,
+      approvalStatus || null,
+      now,
+      prize.id
+    );
 
     recordAuditLog(db, {
       actor: req.user,
@@ -727,7 +958,7 @@ export function createApp(db, realtime) {
         third_ticket_code = excluded.third_ticket_code,
         published_at = excluded.published_at,
         verified_by = excluded.verified_by
-    `).run(id, draw.id, codes[0], codes[1], codes[2], now, `${req.user.full_name} (${req.user.role})`, );
+    `).run(id, draw.id, codes[0], codes[1], codes[2], now, `${req.user.full_name} (${req.user.role})`);
 
     db.prepare("UPDATE draws SET status = 'COMPLETED', last_updated_at = ? WHERE id = ?").run(now, draw.id);
 
@@ -748,26 +979,40 @@ export function createApp(db, realtime) {
     if (req.query.format === 'csv') {
       const header = 'DrawCode,DrawDate,Status,TotalCapacity,ConfirmedIssued,TicketsRemaining,UnpaidReservations,PercentageSold,LastUpdatedAt\n';
       const lines = draws
-        .map(
-          (d) =>
-            `${d.drawCode},${d.drawDate},${d.status},${d.totalCapacity},${d.ticketsSold},${d.ticketsRemaining},${d.unpaidReservations},${d.percentageSoldFormatted},${d.lastUpdatedAt}`
+        .map((d) =>
+          [
+            escapeCsvCell(d.drawCode),
+            escapeCsvCell(d.drawDate),
+            escapeCsvCell(d.status),
+            d.totalCapacity,
+            d.ticketsSold,
+            d.ticketsRemaining,
+            d.unpaidReservations,
+            escapeCsvCell(d.percentageSoldFormatted),
+            escapeCsvCell(d.lastUpdatedAt)
+          ].join(',')
         )
         .join('\n');
-      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
       res.setHeader('Content-Disposition', 'attachment; filename="luckora-inventory-report.csv"');
       return res.send(header + lines);
     }
     res.json({ generatedAt: new Date().toISOString(), draws });
   });
 
-  app.get('/api/admin/audit-logs', auth, requirePermission(db, 'VIEW_AUDIT_LOGS'), (_req, res) => {
-    const logs = db.prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 200').all();
+  app.get('/api/admin/audit-logs', auth, requirePermission(db, 'VIEW_AUDIT_LOGS'), (req, res) => {
+    const { page, limit, offset } = parsePagination(req.query, 30, 100);
+    const total = db.prepare('SELECT COUNT(*) AS cnt FROM audit_logs').get().cnt;
+    const logs = db
+      .prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT ? OFFSET ?')
+      .all(limit, offset);
     res.json({
       immutableEnforced: true,
       logs: logs.map((l) => ({
         ...l,
         details: JSON.parse(l.details_json || '{}')
-      }))
+      })),
+      pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) }
     });
   });
 
@@ -785,6 +1030,12 @@ export function createApp(db, realtime) {
       });
     }
     const { value } = req.body || {};
+    if (setting.key === 'reservation_ttl_minutes') {
+      const ttl = Number(value);
+      if (!Number.isInteger(ttl) || ttl < 1 || ttl > 120) {
+        return res.status(400).json({ error: 'Reservation TTL must be between 1 and 120 minutes.' });
+      }
+    }
     const now = new Date().toISOString();
     db.prepare('UPDATE security_settings SET value = ?, updated_at = ? WHERE key = ?').run(String(value), now, setting.key);
     recordAuditLog(db, {
@@ -798,6 +1049,23 @@ export function createApp(db, realtime) {
     res.json({ ok: true });
   });
 
+  app.post('/api/admin/backup', auth, requirePermission(db, 'MANAGE_SECURITY'), (req, res) => {
+    try {
+      const destFile = createDatabaseBackup(db);
+      recordAuditLog(db, {
+        actor: req.user,
+        action: 'DATABASE_BACKUP_CREATED',
+        entityType: 'DATABASE',
+        entityId: path.basename(destFile),
+        details: { file: path.basename(destFile) },
+        ipAddress: req.ip
+      });
+      res.status(201).json({ ok: true, backupFile: path.basename(destFile), createdAt: new Date().toISOString() });
+    } catch {
+      res.status(500).json({ error: 'Database backup failed.' });
+    }
+  });
+
   app.get('/api/admin/roles', auth, requirePermission(db, 'MANAGE_ROLES'), (_req, res) => {
     const rows = db.prepare('SELECT * FROM role_permissions ORDER BY role, permission').all();
     res.json({ permissions: rows });
@@ -807,6 +1075,10 @@ export function createApp(db, realtime) {
     const { role, permission, allowed } = req.body || {};
     if (role === 'SUPER_ADMIN') {
       return res.status(400).json({ error: 'SUPER_ADMIN permissions cannot be revoked.' });
+    }
+    const existing = db.prepare('SELECT 1 FROM role_permissions WHERE role = ? AND permission = ?').get(role, permission);
+    if (!existing) {
+      return res.status(404).json({ error: 'Role or permission not found.' });
     }
     db.prepare('UPDATE role_permissions SET allowed = ? WHERE role = ? AND permission = ?').run(allowed ? 1 : 0, role, permission);
     recordAuditLog(db, {
@@ -823,11 +1095,31 @@ export function createApp(db, realtime) {
   // Serve built frontend in production / unified mode
   const webDistDir = path.join(__dirname, '..', '..', 'web', 'dist');
   if (fs.existsSync(webDistDir)) {
-    app.use(express.static(webDistDir));
+    app.use(
+      express.static(webDistDir, {
+        maxAge: '1h',
+        setHeaders(res, filePath) {
+          if (filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        }
+      })
+    );
     app.get(/^(?!\/api|\/ws).*/, (_req, res) => {
       res.sendFile(path.join(webDistDir, 'index.html'));
     });
   }
+
+  // Global safe error handler
+  app.use((err, _req, res, _next) => {
+    if (err?.message === 'Origin not permitted by CORS policy') {
+      return res.status(403).json({ error: 'Origin not allowed.' });
+    }
+    if (err?.type === 'entity.parse.failed') {
+      return res.status(400).json({ error: 'Malformed JSON request body.' });
+    }
+    res.status(500).json({ error: 'Internal server error.' });
+  });
 
   return app;
 }

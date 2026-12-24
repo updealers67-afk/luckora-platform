@@ -154,7 +154,7 @@ export function ExactSalesCounter({
           <button
             type="button"
             onClick={onSimulateAction}
-            className="px-4 py-2 rounded-xl bg-[#D8B66D] hover:bg-[#F2D99B] text-[#0B0C10] font-semibold text-xs tracking-wide transition cursor-pointer"
+            className="min-h-[44px] px-4 py-2 rounded-xl bg-[#D8B66D] hover:bg-[#F2D99B] text-[#0B0C10] font-semibold text-xs tracking-wide transition cursor-pointer"
           >
             Simulate Demo Reservation (Rs. {counter.ticketPrice})
           </button>
