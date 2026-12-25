@@ -4,7 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { createDatabase, createDatabaseBackup } from '../src/db.js';
+import { createDatabase, createDatabaseBackup, pruneExpiredIdempotencyKeys } from '../src/db.js';
 import { createApp } from '../src/app.js';
 import { RealtimeHub } from '../src/realtime.js';
 import { releaseExpiredReservations } from '../src/ticketEngine.js';
@@ -41,8 +41,11 @@ test('LUCKORA backend exact counter, idempotency, pagination, RBAC, expiry & bac
   // 2. Security headers & health endpoint
   assert.equal(todayRes.headers.get('x-content-type-options'), 'nosniff');
   assert.equal(todayRes.headers.get('x-frame-options'), 'DENY');
+  assert.ok(todayRes.headers.get('content-security-policy')?.includes("default-src 'self'"));
   const healthRes = await fetch(`${baseUrl}/api/health`);
   assert.equal(healthRes.status, 200);
+  const healthBody = await healthRes.json();
+  assert.equal(healthBody.database, 'CONNECTED');
 
   // 3. Registration validation & duplicate email protection
   const badReg = await fetch(`${baseUrl}/api/auth/register`, {
@@ -411,4 +414,21 @@ test('LUCKORA wallet earnings, bank account options, idempotent withdrawal & saf
     headers: { Authorization: `Bearer ${customerToken}` }
   });
   assert.equal(livePayoutRes.status, 403);
+});
+
+test('LUCKORA idempotency key retention pruning', () => {
+  const db = createDatabase(':memory:');
+  db.prepare(`
+    INSERT INTO idempotency_keys (key, user_id, endpoint, status_code, response_json, created_at)
+    VALUES ('stale-key', 'usr_customer_demo', 'RESERVE', 201, '{}', '2020-01-01T00:00:00.000Z')
+  `).run();
+  db.prepare(`
+    INSERT INTO idempotency_keys (key, user_id, endpoint, status_code, response_json, created_at)
+    VALUES ('fresh-key', 'usr_customer_demo', 'RESERVE', 201, '{}', ?)
+  `).run(new Date().toISOString());
+
+  const pruned = pruneExpiredIdempotencyKeys(db, 48);
+  assert.equal(pruned, 1);
+  const remaining = db.prepare('SELECT key FROM idempotency_keys').all().map((r) => r.key);
+  assert.deepEqual(remaining, ['fresh-key']);
 });

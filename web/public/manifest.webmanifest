@@ -1,0 +1,19 @@
+{
+  "name": "LUCKORA — Your Day. Your Chance.",
+  "short_name": "LUCKORA",
+  "description": "Premium daily draw information, exact inventory counter, and digital ticket management platform.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "theme_color": "#0B0C10",
+  "background_color": "#0B0C10",
+  "icons": [
+    {
+      "src": "/luckora-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

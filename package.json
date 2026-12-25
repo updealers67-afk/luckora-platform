@@ -12,6 +12,7 @@
     "build:web": "npm --prefix web run build",
     "dev": "node backend/src/server.js",
     "start": "node backend/src/server.js",
-    "test:backend": "node --test backend/tests/api.test.js"
+    "test:backend": "node --test backend/tests/api.test.js",
+    "verify": "npm run test:backend && npm run build:web"
   }
 }

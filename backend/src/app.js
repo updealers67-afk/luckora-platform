@@ -93,12 +93,16 @@ export function createApp(db, realtime) {
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
 
-  // Security headers
+  // Security headers + CSP
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' ws: wss: https:; frame-ancestors 'none'; base-uri 'self'"
+    );
     if (process.env.NODE_ENV === 'production') {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     }
@@ -126,21 +130,28 @@ export function createApp(db, realtime) {
 
   // Health & Legal Prototype Safeguards
   app.get('/api/health', (_req, res) => {
-    const activeDraw = getActiveDraw(db);
-    res.json({
-      status: 'OK',
-      brand: 'LUCKORA',
-      mode: 'LEGAL_REVIEW_PROTOTYPE',
-      safeguards: {
-        realMoneyPaymentsEnabled: false,
-        liveTicketIssuanceEnabled: false,
-        realPrizeClaimsEnabled: false,
-        disclaimer:
-          'Simulated prototype for Sri Lankan legal and regulatory review. No real-money purchases, live ticket issuance, or genuine lottery results.'
-      },
-      activeDraw: activeDraw ? buildDrawCounterSnapshot(activeDraw) : null,
-      timestamp: new Date().toISOString()
-    });
+    try {
+      db.prepare('SELECT 1 AS ok').get();
+      const activeDraw = getActiveDraw(db);
+      res.json({
+        status: 'OK',
+        database: 'CONNECTED',
+        uptimeSeconds: Math.floor(process.uptime()),
+        brand: 'LUCKORA',
+        mode: 'LEGAL_REVIEW_PROTOTYPE',
+        safeguards: {
+          realMoneyPaymentsEnabled: false,
+          liveTicketIssuanceEnabled: false,
+          realPrizeClaimsEnabled: false,
+          disclaimer:
+            'Simulated prototype for Sri Lankan legal and regulatory review. No real-money purchases, live ticket issuance, or genuine lottery results.'
+        },
+        activeDraw: activeDraw ? buildDrawCounterSnapshot(activeDraw) : null,
+        timestamp: new Date().toISOString()
+      });
+    } catch {
+      res.status(503).json({ status: 'DEGRADED', database: 'UNAVAILABLE' });
+    }
   });
 
   // Public Draw & Exact Counter Endpoints

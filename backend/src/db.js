@@ -33,6 +33,8 @@ export function createDatabase(dbPath) {
 
   const db = new DatabaseSync(resolvedPath);
   db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA synchronous = NORMAL;');
+  db.exec('PRAGMA busy_timeout = 5000;');
   db.exec('PRAGMA foreign_keys = ON;');
 
   db.exec(`
@@ -267,14 +269,33 @@ export function createDatabase(dbPath) {
   return db;
 }
 
-export function createDatabaseBackup(db, backupDir) {
+export function createDatabaseBackup(db, backupDir, maxRetained = 14) {
   const targetDir = backupDir || path.join(__dirname, '..', 'backups');
   fs.mkdirSync(targetDir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const destFile = path.join(targetDir, `luckora-backup-${stamp}.db`);
   const escaped = destFile.replace(/'/g, "''");
   db.exec(`VACUUM INTO '${escaped}';`);
+
+  try {
+    const files = fs
+      .readdirSync(targetDir)
+      .filter((f) => f.startsWith('luckora-backup-') && f.endsWith('.db'))
+      .sort()
+      .reverse();
+    for (const stale of files.slice(maxRetained)) {
+      fs.unlinkSync(path.join(targetDir, stale));
+    }
+  } catch {
+    // Non-fatal retention cleanup
+  }
   return destFile;
+}
+
+export function pruneExpiredIdempotencyKeys(db, maxAgeHours = 48) {
+  const cutoff = new Date(Date.now() - maxAgeHours * 60 * 60 * 1000).toISOString();
+  const res = db.prepare('DELETE FROM idempotency_keys WHERE created_at < ?').run(cutoff);
+  return res.changes || 0;
 }
 
 function seedInitialData(db) {
