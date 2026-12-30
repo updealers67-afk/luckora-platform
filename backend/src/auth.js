@@ -14,6 +14,20 @@ function resolveTokenSecret() {
 
 const TOKEN_SECRET = resolveTokenSecret();
 
+function readCookie(req, name) {
+  const header = req.headers.cookie || '';
+  for (const part of header.split(';')) {
+    const separator = part.indexOf('=');
+    if (separator < 0 || part.slice(0, separator).trim() !== name) continue;
+    try {
+      return decodeURIComponent(part.slice(separator + 1).trim());
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 function base64UrlEncode(input) {
   return Buffer.from(input).toString('base64url');
 }
@@ -59,18 +73,25 @@ export function verifyToken(token) {
 export function requireAuth(db) {
   return (req, res, next) => {
     const authHeader = req.headers.authorization || '';
-    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+    const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+    const token = bearerToken || readCookie(req, 'luckora_session');
     const payload = verifyToken(token);
     if (!payload) {
       return res.status(401).json({ error: 'Authentication required' });
     }
     const user = db
       .prepare(
-        'SELECT id, full_name, email, phone, role, kyc_status, nic_or_passport_masked, language, privacy_marketing, privacy_analytics, is_active, created_at FROM users WHERE id = ?'
+        'SELECT id, full_name, email, phone, role, kyc_status, nic_or_passport_masked, language, privacy_marketing, privacy_analytics, is_active, email_verified_at, auth_version, created_at FROM users WHERE id = ?'
       )
       .get(payload.sub);
     if (!user || !user.is_active) {
       return res.status(401).json({ error: 'Account inactive or unavailable' });
+    }
+    if (Number(payload.ver || 0) !== Number(user.auth_version || 0)) {
+      return res.status(401).json({ error: 'Session expired. Please sign in again.' });
+    }
+    if (process.env.NODE_ENV === 'production' && !user.email_verified_at) {
+      return res.status(403).json({ error: 'Please verify your email before using your account.' });
     }
     req.user = user;
     next();

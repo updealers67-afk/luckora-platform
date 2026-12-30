@@ -44,6 +44,8 @@ export function createDatabase(dbPath) {
       email TEXT NOT NULL UNIQUE,
       phone TEXT NOT NULL,
       password_hash TEXT NOT NULL,
+      email_verified_at TEXT,
+      auth_version INTEGER NOT NULL DEFAULT 0,
       role TEXT NOT NULL CHECK (role IN ('CUSTOMER', 'SUPER_ADMIN', 'DRAW_OPERATOR', 'FINANCE_AUDITOR', 'SUPPORT_AGENT')),
       kyc_status TEXT NOT NULL DEFAULT 'UNVERIFIED' CHECK (kyc_status IN ('UNVERIFIED', 'PENDING_REVIEW', 'VERIFIED_DEMO')),
       nic_or_passport_masked TEXT DEFAULT '',
@@ -264,9 +266,69 @@ export function createDatabase(dbPath) {
     CREATE INDEX IF NOT EXISTS idx_withdrawals_user ON withdrawals(user_id, created_at DESC);
   `);
 
+  const userColumns = new Set(db.prepare('PRAGMA table_info(users)').all().map((column) => column.name));
+  if (!userColumns.has('email_verified_at')) db.exec('ALTER TABLE users ADD COLUMN email_verified_at TEXT');
+  if (!userColumns.has('auth_version')) db.exec('ALTER TABLE users ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 0');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS auth_action_tokens (
+      token_hash TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      purpose TEXT NOT NULL CHECK (purpose IN ('EMAIL_VERIFY', 'PASSWORD_RESET')),
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      used_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_auth_action_tokens_user_purpose
+      ON auth_action_tokens(user_id, purpose, created_at DESC);
+  `);
+
   seedInitialData(db);
   seedWalletDemoData(db);
+  if (process.env.NODE_ENV === 'production') {
+    disableSeededDemoAccounts(db);
+    bootstrapInitialAdmin(db);
+  }
   return db;
+}
+
+function disableSeededDemoAccounts(db) {
+  db.prepare(`
+    UPDATE users SET is_active = 0, auth_version = auth_version + 1
+    WHERE id IN ('usr_customer_demo', 'usr_super_admin', 'usr_draw_operator', 'usr_finance_auditor')
+  `).run();
+}
+
+function bootstrapInitialAdmin(db) {
+  const activeAdmin = db.prepare("SELECT id FROM users WHERE role = 'SUPER_ADMIN' AND is_active = 1 LIMIT 1").get();
+  if (activeAdmin) return;
+
+  const email = String(process.env.LUCKORA_INITIAL_ADMIN_EMAIL || '').trim().toLowerCase();
+  const password = process.env.LUCKORA_INITIAL_ADMIN_PASSWORD || '';
+  if (!email && !password) return;
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || password.length < 16 || password.length > 128) {
+    throw new Error('LUCKORA_INITIAL_ADMIN_EMAIL must be valid and LUCKORA_INITIAL_ADMIN_PASSWORD must be 16-128 characters.');
+  }
+
+  const existing = db.prepare('SELECT id, role FROM users WHERE email = ?').get(email);
+  if (existing) {
+    if (existing.id !== 'usr_super_admin' || existing.role !== 'SUPER_ADMIN') {
+      throw new Error('LUCKORA_INITIAL_ADMIN_EMAIL already belongs to a non-demo account; choose a new email for initial admin bootstrap.');
+    }
+    const now = new Date().toISOString();
+    db.prepare(`
+      UPDATE users
+      SET full_name = ?, password_hash = ?, email_verified_at = ?, is_active = 1, auth_version = auth_version + 1
+      WHERE id = ?
+    `).run(process.env.LUCKORA_INITIAL_ADMIN_NAME?.trim() || 'LUCKORA Administrator', hashPassword(password), now, existing.id);
+    return;
+  }
+
+  const now = new Date().toISOString();
+  const id = `usr_${crypto.randomUUID().slice(0, 12)}`;
+  db.prepare(`
+    INSERT INTO users (id, full_name, email, phone, password_hash, email_verified_at, auth_version, role, kyc_status, language, created_at)
+    VALUES (?, ?, ?, '', ?, ?, 0, 'SUPER_ADMIN', 'UNVERIFIED', 'en', ?)
+  `).run(id, process.env.LUCKORA_INITIAL_ADMIN_NAME?.trim() || 'LUCKORA Administrator', email, hashPassword(password), now, now);
 }
 
 export function createDatabaseBackup(db, backupDir, maxRetained = 14) {

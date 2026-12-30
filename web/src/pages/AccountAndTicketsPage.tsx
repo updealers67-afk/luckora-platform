@@ -84,13 +84,26 @@ export function AccountAndTicketsPage({
   onOpenReserveModal,
   onOpenSupport
 }: AccountPageProps) {
-  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+  const [authMode, setAuthMode] = useState<'login' | 'register' | 'forgot' | 'reset' | 'verify'>(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.has('verifyEmail')) return 'verify';
+    if (params.has('resetPassword')) return 'reset';
+    return 'login';
+  });
+  const [authActionToken, setAuthActionToken] = useState(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('verifyEmail') || params.get('resetPassword') || '';
+  });
   const [fullName, setFullName] = useState('');
-  const [email, setEmail] = useState('customer@luckora.lk');
-  const [phone, setPhone] = useState('+94 77 000 0000');
-  const [password, setPassword] = useState('Luckora@2026');
+  const [email, setEmail] = useState('');
+  const [phone, setPhone] = useState('');
+  const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [needsVerification, setNeedsVerification] = useState(false);
   const [busy, setBusy] = useState(false);
+  const authSuccessRef = useRef(onAuthSuccess);
+  const verificationRequestRef = useRef<Promise<{ token: string; user: UserProfile }> | null>(null);
 
   const [tab, setTab] = useState<'tickets' | 'withdraw' | 'history' | 'profile' | 'kyc' | 'notifications' | 'settings'>(
     initialTab === 'tickets' ? 'tickets' : initialTab === 'history' ? 'history' : 'profile'
@@ -117,6 +130,10 @@ export function AccountAndTicketsPage({
   const [bankBusy, setBankBusy] = useState<boolean>(false);
 
   useEffect(() => {
+    authSuccessRef.current = onAuthSuccess;
+  }, [onAuthSuccess]);
+
+  useEffect(() => {
     if (wallet?.bankAccounts?.length) {
       const stillExists = wallet.bankAccounts.some((b) => b.id === selectedBankId);
       if (!stillExists) {
@@ -134,40 +151,117 @@ export function AccountAndTicketsPage({
     }
   }, [user, newHolderName]);
 
+  useEffect(() => {
+    const action = new URLSearchParams(window.location.search);
+    if (action.has('verifyEmail') || action.has('resetPassword')) {
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (authMode !== 'verify' || !authActionToken) return;
+    let active = true;
+    setBusy(true);
+    verificationRequestRef.current ??= apiFetch<{ token: string; user: UserProfile }>('/api/auth/verify-email', {
+      method: 'POST',
+      body: JSON.stringify({ token: authActionToken, webSession: true })
+    });
+    verificationRequestRef.current
+      .then((res) => {
+        if (!active) return;
+        setStoredToken(res.token);
+        setAuthMode('login');
+        setAuthActionToken('');
+        setAuthNotice('Email verified. You are signed in.');
+        authSuccessRef.current(res.user);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setAuthError(err instanceof Error ? err.message : 'Email verification failed.');
+        setAuthMode('login');
+        setNeedsVerification(true);
+      })
+      .finally(() => {
+        if (active) setBusy(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [authMode, authActionToken]);
+
   const handleAuth = async (e: React.FormEvent) => {
     e.preventDefault();
     if (busy) return;
     setBusy(true);
     setAuthError(null);
+    setAuthNotice(null);
+    setNeedsVerification(false);
     try {
-      const endpoint = authMode === 'login' ? '/api/auth/login' : '/api/auth/register';
-      const body = authMode === 'login' ? { email, password } : { fullName, email, phone, password };
-      const res = await apiFetch<{ token: string; user: UserProfile }>(endpoint, {
-        method: 'POST',
-        body: JSON.stringify(body)
-      });
-      setStoredToken(res.token);
-      onAuthSuccess(res.user);
+      if (authMode === 'login') {
+        const res = await apiFetch<{ token: string; user: UserProfile }>('/api/auth/login', {
+          method: 'POST',
+          body: JSON.stringify({ email, password, webSession: true })
+        });
+        setStoredToken(res.token);
+        onAuthSuccess(res.user);
+      } else if (authMode === 'register') {
+        const res = await apiFetch<{ message?: string; token?: string; user?: UserProfile }>('/api/auth/register', {
+          method: 'POST',
+          body: JSON.stringify({ fullName, email, phone, password, webSession: true })
+        });
+        setPassword('');
+        if (res.token && res.user) {
+          setStoredToken(res.token);
+          authSuccessRef.current(res.user);
+        } else {
+          setAuthMode('login');
+          setNeedsVerification(true);
+          setAuthNotice(res.message || 'Check your inbox to verify your email.');
+        }
+      } else if (authMode === 'forgot') {
+        const res = await apiFetch<{ message: string }>('/api/auth/password-reset/request', {
+          method: 'POST',
+          body: JSON.stringify({ email })
+        });
+        setAuthMode('login');
+        setAuthNotice(res.message);
+      } else if (authMode === 'reset') {
+        const res = await apiFetch<{ message: string }>('/api/auth/password-reset/confirm', {
+          method: 'POST',
+          body: JSON.stringify({ token: authActionToken, password })
+        });
+        setPassword('');
+        setAuthActionToken('');
+        setAuthMode('login');
+        setAuthNotice(res.message);
+      }
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Authentication failed');
+      if (err instanceof Error && err.message.toLowerCase().includes('verify your email')) {
+        setNeedsVerification(true);
+      }
+      if (err instanceof Error && err.message.toLowerCase().includes('verification email')) {
+        setNeedsVerification(true);
+      }
     } finally {
       setBusy(false);
     }
   };
 
-  const quickDemoLogin = async (demoEmail: string, demoPassword: string) => {
+  const resendVerification = async () => {
     if (busy) return;
     setBusy(true);
     setAuthError(null);
+    setAuthNotice(null);
     try {
-      const res = await apiFetch<{ token: string; user: UserProfile }>('/api/auth/login', {
+      const res = await apiFetch<{ message: string }>('/api/auth/verify-email/resend', {
         method: 'POST',
-        body: JSON.stringify({ email: demoEmail, password: demoPassword })
+        body: JSON.stringify({ email })
       });
-      setStoredToken(res.token);
-      onAuthSuccess(res.user);
+      setAuthNotice(res.message);
+      setNeedsVerification(false);
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Demo login failed');
+      setAuthError(err instanceof Error ? err.message : 'Could not resend verification email.');
     } finally {
       setBusy(false);
     }
@@ -181,47 +275,85 @@ export function AccountAndTicketsPage({
             Customer Vault Access
           </span>
           <h1 className="mt-1 font-display text-2xl font-bold text-[#F5F2EA]">
-            {authMode === 'login' ? 'Sign In to LUCKORA' : 'Create Prototype Account'}
+            {authMode === 'login' ? 'Sign In to LUCKORA'
+              : authMode === 'register' ? 'Create your account'
+                : authMode === 'forgot' ? 'Reset your password'
+                  : authMode === 'reset' ? 'Choose a new password'
+                    : 'Verify your email'}
           </h1>
           <p className="mt-1 text-xs text-[#A6A39B]">
-            Real-money transactions are disabled. Account access manages simulated tickets, earnings, bank options, and KYC preview.
+            Email verification protects your account. Payments and prize claims remain disabled pending required approvals.
           </p>
         </div>
 
-        <div className="flex rounded-xl bg-[#0B0C10] p-1 border border-[#D8B66D]/20">
+        {(authMode === 'login' || authMode === 'register') ? (
+          <div className="flex rounded-xl bg-[#0B0C10] p-1 border border-[#D8B66D]/20">
+            <button
+              type="button"
+              onClick={() => {
+                setAuthMode('login');
+                setAuthError(null);
+                setAuthNotice(null);
+                setNeedsVerification(false);
+              }}
+              className={`flex-1 min-h-[44px] rounded-lg text-xs font-semibold transition cursor-pointer ${
+                authMode === 'login' ? 'bg-[#D8B66D] text-[#0B0C10]' : 'text-[#A6A39B]'
+              }`}
+            >
+              Login
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAuthMode('register');
+                setAuthError(null);
+                setAuthNotice(null);
+                setNeedsVerification(false);
+              }}
+              className={`flex-1 min-h-[44px] rounded-lg text-xs font-semibold transition cursor-pointer ${
+                authMode === 'register' ? 'bg-[#D8B66D] text-[#0B0C10]' : 'text-[#A6A39B]'
+              }`}
+            >
+              Create Account
+            </button>
+          </div>
+        ) : (
           <button
             type="button"
             onClick={() => {
               setAuthMode('login');
               setAuthError(null);
+              setAuthNotice(null);
+              setAuthActionToken('');
             }}
-            className={`flex-1 min-h-[44px] rounded-lg text-xs font-semibold transition cursor-pointer ${
-              authMode === 'login' ? 'bg-[#D8B66D] text-[#0B0C10]' : 'text-[#A6A39B]'
-            }`}
+            className="text-left text-xs text-[#D8B66D] hover:underline cursor-pointer"
           >
-            Login
+            Back to sign in
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              setAuthMode('register');
-              setAuthError(null);
-            }}
-            className={`flex-1 min-h-[44px] rounded-lg text-xs font-semibold transition cursor-pointer ${
-              authMode === 'register' ? 'bg-[#D8B66D] text-[#0B0C10]' : 'text-[#A6A39B]'
-            }`}
-          >
-            Register
-          </button>
-        </div>
+        )}
 
         {authError && (
           <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/35 text-xs text-red-200">
             {authError}
           </div>
         )}
+        {authNotice && (
+          <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-100">
+            {authNotice}
+          </div>
+        )}
+        {needsVerification && (
+          <button
+            type="button"
+            disabled={busy || !email}
+            onClick={resendVerification}
+            className="text-left text-xs text-[#D8B66D] underline disabled:opacity-50"
+          >
+            Resend verification email
+          </button>
+        )}
 
-        <form onSubmit={handleAuth} className="space-y-4">
+        {authMode !== 'verify' ? <form onSubmit={handleAuth} className="space-y-4">
           {authMode === 'register' && (
             <>
               <div>
@@ -231,6 +363,7 @@ export function AccountAndTicketsPage({
                   required
                   minLength={2}
                   value={fullName}
+                autoComplete="name"
                   onChange={(e) => setFullName(e.target.value)}
                   className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#0B0C10] border border-[#D8B66D]/25 text-sm text-[#F5F2EA]"
                 />
@@ -241,67 +374,62 @@ export function AccountAndTicketsPage({
                   type="tel"
                   required
                   value={phone}
+                autoComplete="tel"
                   onChange={(e) => setPhone(e.target.value)}
                   className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#0B0C10] border border-[#D8B66D]/25 text-sm text-[#F5F2EA]"
                 />
               </div>
             </>
           )}
-          <div>
+          {authMode !== 'reset' && <div>
             <label className="block text-xs text-[#A6A39B] mb-1">Email</label>
             <input
               type="email"
               required
               value={email}
+              autoComplete="email"
               onChange={(e) => setEmail(e.target.value)}
               className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#0B0C10] border border-[#D8B66D]/25 text-sm text-[#F5F2EA]"
             />
-          </div>
-          <div>
+          </div>}
+          {(authMode === 'login' || authMode === 'register' || authMode === 'reset') && <div>
             <label className="block text-xs text-[#A6A39B] mb-1">
-              Password {authMode === 'register' && '(min 8 characters)'}
+              {authMode === 'reset' ? 'New password' : 'Password'} {authMode !== 'login' && '(min 8 characters)'}
             </label>
             <input
               type="password"
               required
-              minLength={authMode === 'register' ? 8 : 6}
+              minLength={authMode === 'login' ? 8 : 8}
               value={password}
+              autoComplete={authMode === 'login' ? 'current-password' : 'new-password'}
               onChange={(e) => setPassword(e.target.value)}
               className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#0B0C10] border border-[#D8B66D]/25 text-sm text-[#F5F2EA]"
             />
-          </div>
+          </div>}
           <button
             type="submit"
             disabled={busy}
             className="w-full min-h-[44px] py-3 rounded-xl bg-[#D8B66D] hover:bg-[#F2D99B] text-[#0B0C10] text-xs font-bold tracking-wide transition cursor-pointer disabled:opacity-50"
           >
-            {busy ? 'Authenticating...' : authMode === 'login' ? 'Sign In' : 'Create Account'}
+            {busy ? 'Please wait...' : authMode === 'login' ? 'Sign In'
+              : authMode === 'register' ? 'Create Account'
+                : authMode === 'forgot' ? 'Send Reset Link' : 'Update Password'}
           </button>
-        </form>
+        </form> : <div className="text-sm text-[#A6A39B]">Checking your verification link…</div>}
 
-        <div className="pt-4 border-t border-white/10 space-y-2">
-          <div className="text-[11px] uppercase tracking-wider text-[#A6A39B]">
-            Reviewer Quick Access (Demo Credentials)
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => quickDemoLogin('customer@luckora.lk', 'Luckora@2026')}
-              className="min-h-[44px] py-2 px-3 rounded-xl bg-[#15161B] border border-[#D8B66D]/25 text-xs text-[#F2D99B] hover:border-[#D8B66D] cursor-pointer"
-            >
-              Demo Customer Login
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => quickDemoLogin('admin@luckora.lk', 'Admin@Luckora2026')}
-              className="min-h-[44px] py-2 px-3 rounded-xl bg-[#15161B] border border-white/15 text-xs text-[#F5F2EA] hover:border-[#D8B66D] cursor-pointer"
-            >
-              Demo Super Admin
-            </button>
-          </div>
-        </div>
+        {authMode === 'login' && (
+          <button
+            type="button"
+            onClick={() => {
+              setAuthMode('forgot');
+              setAuthError(null);
+              setAuthNotice(null);
+            }}
+            className="text-xs text-[#D8B66D] hover:underline cursor-pointer"
+          >
+            Forgot password?
+          </button>
+        )}
       </div>
     );
   }

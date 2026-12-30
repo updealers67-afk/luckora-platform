@@ -64,8 +64,8 @@ export function AdminDashboard({
   onExitAdmin
 }: AdminDashboardProps) {
   const [module, setModule] = useState<AdminModule>('analytics');
-  const [loginEmail, setLoginEmail] = useState('admin@luckora.lk');
-  const [loginPassword, setLoginPassword] = useState('Admin@Luckora2026');
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
 
@@ -175,7 +175,7 @@ export function AdminDashboard({
     try {
       const res = await apiFetch<{ token: string; user: UserProfile }>('/api/auth/login', {
         method: 'POST',
-        body: JSON.stringify({ email: loginEmail, password: loginPassword })
+        body: JSON.stringify({ email: loginEmail, password: loginPassword, webSession: true })
       });
       if (res.user.role === 'CUSTOMER') {
         setAuthError('Customer accounts cannot enter the Admin Dashboard.');
@@ -250,41 +250,6 @@ export function AdminDashboard({
             </button>
           </form>
 
-          <div className="pt-4 border-t border-white/10 space-y-2 text-[11px] text-[#A6A39B]">
-            <div className="uppercase tracking-wider">Demo RBAC Accounts:</div>
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setLoginEmail('admin@luckora.lk');
-                  setLoginPassword('Admin@Luckora2026');
-                }}
-                className="min-h-[38px] px-3 py-1 rounded-lg bg-[#15161B] border border-[#D8B66D]/25 text-[#F2D99B] cursor-pointer"
-              >
-                Super Admin
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setLoginEmail('operator@luckora.lk');
-                  setLoginPassword('Operator@2026');
-                }}
-                className="min-h-[38px] px-3 py-1 rounded-lg bg-[#15161B] border border-white/15 text-[#F5F2EA] cursor-pointer"
-              >
-                Draw Operator
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setLoginEmail('auditor@luckora.lk');
-                  setLoginPassword('Auditor@2026');
-                }}
-                className="min-h-[38px] px-3 py-1 rounded-lg bg-[#15161B] border border-white/15 text-[#F5F2EA] cursor-pointer"
-              >
-                Finance Auditor
-              </button>
-            </div>
-          </div>
         </div>
       </div>
     );

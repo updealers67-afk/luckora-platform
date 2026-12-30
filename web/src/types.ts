@@ -54,6 +54,7 @@ export interface UserProfile {
   id: string;
   fullName: string;
   email: string;
+  emailVerified: boolean;
   phone: string;
   role: UserRole;
   kycStatus: 'UNVERIFIED' | 'PENDING_REVIEW' | 'VERIFIED_DEMO';

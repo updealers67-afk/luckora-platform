@@ -5,7 +5,6 @@ import {
   Home,
   Menu,
   RefreshCw,
-  Shield,
   Ticket,
   Trophy,
   User,
@@ -407,15 +406,6 @@ export function App() {
               <span className="hidden sm:inline">{user ? user.fullName.split(' ')[0] : 'Login / Profile'}</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => navigate('admin')}
-              className="hidden md:inline-flex min-h-[44px] items-center gap-1.5 px-3 py-2 rounded-xl bg-[#15161B] border border-white/10 text-[11px] font-semibold text-[#A6A39B] hover:text-[#F2D99B] hover:border-[#D8B66D]/30 transition cursor-pointer"
-              title="Open Separate Admin Dashboard"
-            >
-              <Shield className="w-3.5 h-3.5 text-[#D8B66D]" />
-              <span>Admin</span>
-            </button>
           </div>
         </div>
 
@@ -434,13 +424,6 @@ export function App() {
                 {link.label}
               </button>
             ))}
-            <button
-              type="button"
-              onClick={() => navigate('admin')}
-              className="w-full min-h-[44px] px-3.5 rounded-xl text-left text-xs font-semibold text-[#D8B66D] bg-[#0B0C10] border border-[#D8B66D]/25 cursor-pointer flex items-center gap-2"
-            >
-              <Shield className="w-4 h-4" /> Admin Operations Console
-            </button>
           </div>
         )}
       </header>
@@ -502,6 +485,7 @@ export function App() {
                 loadAccountData(1, 1);
               }}
               onLogout={() => {
+                void apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
                 setStoredToken(null);
                 setUser(null);
                 setTickets([]);
@@ -533,9 +517,6 @@ export function App() {
             </button>
             <button type="button" onClick={() => navigate('support')} className="hover:text-[#F2D99B] cursor-pointer">
               Support
-            </button>
-            <button type="button" onClick={() => navigate('admin')} className="text-[#D8B66D] hover:underline cursor-pointer">
-              Admin Dashboard
             </button>
           </div>
         </div>

@@ -73,7 +73,7 @@ export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): 
     headers.set('Content-Type', 'application/json');
   }
   if (token) {
-    headers.set('Authorization', `Bearer ${token}`);
+    if (token !== 'cookie-session') headers.set('Authorization', `Bearer ${token}`);
   }
 
   let lastError: Error = new ApiError('Network request failed', { isNetworkError: true });
@@ -91,6 +91,7 @@ export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): 
     try {
       const res = await fetch(resolveApiUrl(path), {
         ...fetchOpts,
+        credentials: fetchOpts.credentials || 'same-origin',
         headers,
         signal: controller.signal
       });

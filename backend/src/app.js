@@ -36,6 +36,7 @@ function sanitizeUser(user) {
     id: safe.id,
     fullName: safe.full_name,
     email: safe.email,
+    emailVerified: Boolean(safe.email_verified_at),
     phone: safe.phone,
     role: safe.role,
     kycStatus: safe.kyc_status,
@@ -59,6 +60,94 @@ function escapeCsvCell(val) {
   const str = String(val ?? '');
   const guarded = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
   return `"${guarded.replace(/"/g, '""')}"`;
+}
+
+function emailDeliveryIsConfigured() {
+  return Boolean(process.env.RESEND_API_KEY && process.env.LUCKORA_EMAIL_FROM && process.env.LUCKORA_PUBLIC_URL);
+}
+
+function createAuthActionToken(db, userId, purpose, ttlMs) {
+  const now = new Date();
+  const rawToken = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+  db.prepare(`
+    UPDATE auth_action_tokens SET used_at = ?
+    WHERE user_id = ? AND purpose = ? AND used_at IS NULL
+  `).run(now.toISOString(), userId, purpose);
+  db.prepare(`
+    INSERT INTO auth_action_tokens (token_hash, user_id, purpose, expires_at, created_at)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(tokenHash, userId, purpose, new Date(now.getTime() + ttlMs).toISOString(), now.toISOString());
+  return rawToken;
+}
+
+async function sendAuthEmail({ to, subject, text, html }) {
+  if (!emailDeliveryIsConfigured()) throw new Error('AUTH_EMAIL_NOT_CONFIGURED');
+  let publicUrl;
+  try {
+    publicUrl = new URL(process.env.LUCKORA_PUBLIC_URL);
+  } catch {
+    throw new Error('AUTH_EMAIL_NOT_CONFIGURED');
+  }
+  if (process.env.NODE_ENV === 'production' && publicUrl.protocol !== 'https:') {
+    throw new Error('AUTH_EMAIL_NOT_CONFIGURED');
+  }
+
+  const response = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      from: process.env.LUCKORA_EMAIL_FROM,
+      to: [to],
+      subject,
+      text,
+      html
+    })
+  });
+  if (!response.ok) throw new Error('AUTH_EMAIL_DELIVERY_FAILED');
+}
+
+function buildAuthActionUrl(queryKey, token) {
+  const url = new URL('/profile', process.env.LUCKORA_PUBLIC_URL);
+  url.searchParams.set(queryKey, token);
+  return url.toString();
+}
+
+async function sendVerificationEmail(email, token) {
+  const url = buildAuthActionUrl('verifyEmail', token);
+  await sendAuthEmail({
+    to: email,
+    subject: 'Verify your LUCKORA email',
+    text: `Verify your LUCKORA email within one hour: ${url}`,
+    html: `<p>Verify your LUCKORA email within one hour:</p><p><a href="${url}">Verify email</a></p>`
+  });
+}
+
+async function sendPasswordResetEmail(email, token) {
+  const url = buildAuthActionUrl('resetPassword', token);
+  await sendAuthEmail({
+    to: email,
+    subject: 'Reset your LUCKORA password',
+    text: `Reset your LUCKORA password within 30 minutes: ${url}`,
+    html: `<p>Reset your LUCKORA password within 30 minutes:</p><p><a href="${url}">Reset password</a></p>`
+  });
+}
+
+function sendAuthSession(req, res, token, user, status = 200) {
+  if (req.body?.webSession === true) {
+    res.cookie('luckora_session', token, {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === 'production',
+      sameSite: 'strict',
+      path: '/',
+      maxAge: 24 * 60 * 60_000
+    });
+    return res.status(status).json({ token: 'cookie-session', user: sanitizeUser(user) });
+  }
+  return res.status(status).json({ token, user: sanitizeUser(user) });
 }
 
 function buildCorsMiddleware() {
@@ -347,12 +436,17 @@ export function createApp(db, realtime) {
   });
 
   // Authentication
-  app.post('/api/auth/register', authRateLimit, (req, res) => {
+  app.post('/api/auth/register', authRateLimit, async (req, res) => {
     const { fullName, email, phone, password } = req.body || {};
     const cleanName = String(fullName || '').trim();
     const normalizedEmail = String(email || '').trim().toLowerCase();
     const cleanPhone = String(phone || '').trim();
     const rawPassword = String(password || '');
+    const verificationRequired = process.env.NODE_ENV === 'production';
+
+    if (verificationRequired && !emailDeliveryIsConfigured()) {
+      return res.status(503).json({ error: 'Account email is not configured yet. Please try again later.' });
+    }
 
     if (cleanName.length < 2 || cleanName.length > 80) {
       return res.status(400).json({ error: 'Full name must be between 2 and 80 characters.' });
@@ -375,13 +469,13 @@ export function createApp(db, realtime) {
     const userId = `usr_${crypto.randomUUID().slice(0, 12)}`;
     const now = new Date().toISOString();
     db.prepare(`
-      INSERT INTO users (id, full_name, email, phone, password_hash, role, kyc_status, language, created_at)
-      VALUES (?, ?, ?, ?, ?, 'CUSTOMER', 'UNVERIFIED', 'en', ?)
-    `).run(userId, cleanName, normalizedEmail, cleanPhone, hashPassword(rawPassword), now);
+      INSERT INTO users (id, full_name, email, phone, password_hash, email_verified_at, auth_version, role, kyc_status, language, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, 0, 'CUSTOMER', 'UNVERIFIED', 'en', ?)
+    `).run(userId, cleanName, normalizedEmail, cleanPhone, hashPassword(rawPassword), verificationRequired ? null : now, now);
 
     db.prepare(`
       INSERT INTO notifications (id, user_id, title, message, category, is_read, created_at)
-      VALUES (?, ?, 'Welcome to LUCKORA Prototype', 'Your demo customer account is ready. Real-money purchases remain disabled pending regulatory approval.', 'SYSTEM', 0, ?)
+      VALUES (?, ?, 'Welcome to LUCKORA', 'Your account is ready. Account features are available after your email is verified.', 'SYSTEM', 0, ?)
     `).run(`ntf_${crypto.randomUUID().slice(0, 12)}`, userId, now);
 
     const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
@@ -394,8 +488,110 @@ export function createApp(db, realtime) {
       ipAddress: req.ip
     });
 
-    const token = signToken({ sub: user.id, role: user.role, email: user.email });
-    res.status(201).json({ token, user: sanitizeUser(user) });
+    if (verificationRequired) {
+      const rawToken = createAuthActionToken(db, userId, 'EMAIL_VERIFY', 60 * 60_000);
+      try {
+        await sendVerificationEmail(normalizedEmail, rawToken);
+      } catch (err) {
+        return res.status(503).json({
+          error: err?.message === 'AUTH_EMAIL_NOT_CONFIGURED'
+            ? 'Account email is not configured yet. Please try again later.'
+            : 'We could not send the verification email. Please use the resend option and try again.'
+        });
+      }
+      return res.status(201).json({
+        requiresEmailVerification: true,
+        message: 'Check your inbox for a verification link. It expires in one hour.'
+      });
+    }
+
+    const token = signToken({ sub: user.id, role: user.role, email: user.email, ver: user.auth_version || 0 });
+    return sendAuthSession(req, res, token, user, 201);
+  });
+
+  app.post('/api/auth/verify-email/resend', authRateLimit, async (req, res) => {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    if (!emailDeliveryIsConfigured()) {
+      return res.status(503).json({ error: 'Account email is not configured yet. Please try again later.' });
+    }
+    const user = isValidEmail(email)
+      ? db.prepare('SELECT id, email, email_verified_at, is_active FROM users WHERE email = ?').get(email)
+      : null;
+    if (user && user.is_active && !user.email_verified_at) {
+      const token = createAuthActionToken(db, user.id, 'EMAIL_VERIFY', 60 * 60_000);
+      try {
+        await sendVerificationEmail(user.email, token);
+      } catch {
+        return res.status(503).json({ error: 'We could not send the verification email. Please try again later.' });
+      }
+    }
+    return res.status(202).json({ message: 'If that account needs verification, a new email is on its way.' });
+  });
+
+  app.post('/api/auth/verify-email', authRateLimit, (req, res) => {
+    const rawToken = String(req.body?.token || '');
+    if (rawToken.length < 32 || rawToken.length > 128) {
+      return res.status(400).json({ error: 'This verification link is invalid or expired.' });
+    }
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const now = new Date().toISOString();
+    const used = db.prepare(`
+      UPDATE auth_action_tokens SET used_at = ?
+      WHERE token_hash = ? AND purpose = 'EMAIL_VERIFY' AND used_at IS NULL AND expires_at > ?
+    `).run(now, tokenHash, now);
+    if (!used.changes) return res.status(400).json({ error: 'This verification link is invalid or expired.' });
+    const action = db.prepare('SELECT user_id FROM auth_action_tokens WHERE token_hash = ?').get(tokenHash);
+    const user = db.prepare('SELECT * FROM users WHERE id = ? AND is_active = 1').get(action?.user_id);
+    if (!user) return res.status(400).json({ error: 'This verification link is invalid or expired.' });
+    db.prepare('UPDATE users SET email_verified_at = COALESCE(email_verified_at, ?), auth_version = auth_version + 1 WHERE id = ?').run(now, user.id);
+    const verifiedUser = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
+    const token = signToken({ sub: verifiedUser.id, role: verifiedUser.role, email: verifiedUser.email, ver: verifiedUser.auth_version || 0 });
+    return sendAuthSession(req, res, token, verifiedUser);
+  });
+
+  app.post('/api/auth/password-reset/request', authRateLimit, async (req, res) => {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    if (!emailDeliveryIsConfigured()) {
+      return res.status(503).json({ error: 'Account email is not configured yet. Please try again later.' });
+    }
+    const user = isValidEmail(email)
+      ? db.prepare('SELECT id, email, email_verified_at, is_active FROM users WHERE email = ?').get(email)
+      : null;
+    if (user && user.is_active && user.email_verified_at) {
+      const token = createAuthActionToken(db, user.id, 'PASSWORD_RESET', 30 * 60_000);
+      try {
+        await sendPasswordResetEmail(user.email, token);
+      } catch {
+        return res.status(503).json({ error: 'We could not send the password reset email. Please try again later.' });
+      }
+    }
+    return res.status(202).json({ message: 'If that verified account exists, a reset link is on its way.' });
+  });
+
+  app.post('/api/auth/password-reset/confirm', authRateLimit, (req, res) => {
+    const rawToken = String(req.body?.token || '');
+    const password = String(req.body?.password || '');
+    if (rawToken.length < 32 || rawToken.length > 128) {
+      return res.status(400).json({ error: 'This reset link is invalid or expired.' });
+    }
+    if (!isStrongPassword(password)) {
+      return res.status(400).json({ error: 'Password must be between 8 and 128 characters.' });
+    }
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const now = new Date().toISOString();
+    const used = db.prepare(`
+      UPDATE auth_action_tokens SET used_at = ?
+      WHERE token_hash = ? AND purpose = 'PASSWORD_RESET' AND used_at IS NULL AND expires_at > ?
+    `).run(now, tokenHash, now);
+    if (!used.changes) return res.status(400).json({ error: 'This reset link is invalid or expired.' });
+    const action = db.prepare('SELECT user_id FROM auth_action_tokens WHERE token_hash = ?').get(tokenHash);
+    const user = db.prepare('SELECT id FROM users WHERE id = ? AND is_active = 1').get(action?.user_id);
+    if (!user) return res.status(400).json({ error: 'This reset link is invalid or expired.' });
+    db.prepare('UPDATE users SET password_hash = ?, auth_version = auth_version + 1 WHERE id = ?')
+      .run(hashPassword(password), user.id);
+    db.prepare("UPDATE auth_action_tokens SET used_at = ? WHERE user_id = ? AND purpose = 'PASSWORD_RESET' AND used_at IS NULL")
+      .run(now, user.id);
+    return res.json({ message: 'Password updated. Please sign in with your new password.' });
   });
 
   app.post('/api/auth/login', authRateLimit, (req, res) => {
@@ -410,8 +606,21 @@ export function createApp(db, realtime) {
     if (!user.is_active) {
       return res.status(403).json({ error: 'Account is suspended.' });
     }
-    const token = signToken({ sub: user.id, role: user.role, email: user.email });
-    res.json({ token, user: sanitizeUser(user) });
+    if (process.env.NODE_ENV === 'production' && !user.email_verified_at) {
+      return res.status(403).json({ error: 'Please verify your email before signing in.' });
+    }
+    const token = signToken({ sub: user.id, role: user.role, email: user.email, ver: user.auth_version || 0 });
+    return sendAuthSession(req, res, token, user);
+  });
+
+  app.post('/api/auth/logout', (_req, res) => {
+    res.clearCookie('luckora_session', {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === 'production',
+      sameSite: 'strict',
+      path: '/'
+    });
+    return res.json({ ok: true });
   });
 
   // Customer Account Routes

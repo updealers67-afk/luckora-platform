@@ -15,12 +15,19 @@ LUCKORA combines a persistent SQLite ledger (`node:sqlite`), Server-Sent Events 
    - `NODE_ENV=production`
    - `LUCKORA_JWT_SECRET=<generate 32+ char CSPRNG hex string>`
    - `LUCKORA_DB_PATH=/app/data/luckora.db`
-   - `ALLOWED_ORIGINS=https://<your-domain>`
-4. Railway provisions HTTPS automatically and exposes `/`, `/admin`, `/api/*`, `/api/stream/counter`, and `/ws`.
+   - `LUCKORA_PUBLIC_URL=https://<your-railway-domain>`
+   - `ALLOWED_ORIGINS=https://<your-railway-domain>`
+   - `RESEND_API_KEY=<Resend API key>`
+   - `LUCKORA_EMAIL_FROM=LUCKORA <accounts@your-verified-domain>`
+   - `LUCKORA_INITIAL_ADMIN_EMAIL=<your-admin-email>`
+   - `LUCKORA_INITIAL_ADMIN_PASSWORD=<random secret, at least 16 characters>`
+4. Verify your sender domain in Resend before enabling account registration. Resend sends one-hour email-verification links and 30-minute password-reset links.
+5. On first production boot, the configured initial admin is created and seeded demo accounts are disabled. Remove the two `LUCKORA_INITIAL_ADMIN_*` secrets after confirming the new admin can sign in.
+6. Live payments, statutory ticket issuance, and real prize claims remain locked. Do not enable them until the required Sri Lankan approvals and an approved payment/acquiring integration are in place.
+7. Railway provisions HTTPS automatically and exposes `/`, `/admin`, `/api/*`, `/api/stream/counter`, and `/ws`.
 
-## Option B: Separate Frontend (Netlify/Cloudflare Pages) + Backend (Railway/Render)
-1. Deploy `backend/` using the Dockerfile to Railway or Render with `ALLOWED_ORIGINS=https://<your-frontend-domain>`.
-2. Build `web/` with `VITE_API_BASE_URL=https://<your-backend-domain>` and deploy `web/dist` to Netlify or Cloudflare Pages.
+## Browser Authentication Deployment Note
+The browser app uses an HttpOnly session cookie. Keep the browser frontend and API on the same origin (the unified container above). The Android app can continue using bearer tokens against the API.
 
 ## Database Backups & Recovery
 - Admins with `MANAGE_SECURITY` can trigger an online snapshot (`VACUUM INTO`) via **Admin Dashboard -> Security Settings -> Create Backup Snapshot** (`POST /api/admin/backup`).
