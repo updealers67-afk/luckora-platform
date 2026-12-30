@@ -88,6 +88,19 @@ function buildCorsMiddleware() {
   });
 }
 
+function isSameOriginRequest(req) {
+  const origin = req.get('origin');
+  const host = req.get('host');
+  if (!origin || !host) return false;
+
+  try {
+    const originUrl = new URL(origin);
+    return originUrl.protocol === `${req.protocol}:` && originUrl.host.toLowerCase() === host.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
 export function createApp(db, realtime) {
   const app = express();
   app.set('trust proxy', 1);
@@ -112,7 +125,13 @@ export function createApp(db, realtime) {
     next();
   });
 
-  app.use(buildCorsMiddleware());
+  const corsMiddleware = buildCorsMiddleware();
+  app.use((req, res, next) => {
+    // Same-origin requests do not need CORS headers, and must keep working even
+    // when a production cross-origin allowlist has not been configured yet.
+    if (isSameOriginRequest(req)) return next();
+    corsMiddleware(req, res, next);
+  });
   app.use(
     compression({
       filter(req, res) {
