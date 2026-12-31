@@ -56,19 +56,22 @@ export function DrawStatusBadge({ status }: { status: DrawStatus | string }) {
 }
 
 export function PrototypeDisclaimerBanner() {
+  const productionPrelaunch = import.meta.env.PROD;
   return (
     <div className="bg-[#15161B] border-b border-[#D8B66D]/20 text-[11px] md:text-xs text-[#A6A39B]">
       <div className="max-w-7xl mx-auto px-4 py-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <span className="px-2 py-0.5 rounded bg-[#D8B66D]/15 border border-[#D8B66D]/40 text-[#F2D99B] font-semibold tracking-wider uppercase text-[10px]">
-            DEMO ONLY
+            {productionPrelaunch ? 'PRE-LAUNCH' : 'DEVELOPMENT PREVIEW'}
           </span>
           <span>
-            Independent lottery concept for Sri Lankan legal review. Real-money payments, live ticket issuance, and prize claims are disabled.
+            {productionPrelaunch
+              ? 'Account services are available. Draws, ticket sales, ticket issuance, and prize claims are not available before licensing.'
+              : 'Local development data is simulated. Do not use it for real transactions, tickets, or results.'}
           </span>
         </div>
         <span className="text-[#D8B66D] font-medium tracking-wide hidden sm:inline">
-          SIMULATED ENVIRONMENT
+          {productionPrelaunch ? 'ACCOUNT SERVICES ONLY' : 'LOCAL SIMULATION'}
         </span>
       </div>
     </div>

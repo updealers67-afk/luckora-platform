@@ -10,6 +10,7 @@ import {
   FileText,
   KeyRound,
   Lock,
+  MessageSquare,
   Search,
   Shield,
   ShieldAlert,
@@ -18,7 +19,7 @@ import {
   Users
 } from 'lucide-react';
 import { apiFetch, formatDateTime, formatExactInt, setStoredToken } from '../api';
-import { CounterSnapshot, DrawStatus, PaginationMeta, UserProfile } from '../types';
+import { CounterSnapshot, DrawStatus, PaginationMeta, SupportTicketItem, UserProfile } from '../types';
 import { BrandLogo, DrawStatusBadge } from '../components/BrandMark';
 
 type AdminModule =
@@ -33,7 +34,8 @@ type AdminModule =
   | 'reports'
   | 'audit'
   | 'security'
-  | 'roles';
+  | 'roles'
+  | 'support';
 
 interface AdminDashboardProps {
   user: UserProfile | null;
@@ -42,7 +44,7 @@ interface AdminDashboardProps {
   onExitAdmin: () => void;
 }
 
-const MODULES: { id: AdminModule; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
+const ALL_MODULES: { id: AdminModule; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: 'analytics', label: 'Dashboard Analytics', icon: BarChart3 },
   { id: 'draws', label: 'Daily Draw Management', icon: CalendarClock },
   { id: 'inventory', label: 'Ticket Inventory', icon: Activity },
@@ -54,8 +56,13 @@ const MODULES: { id: AdminModule; label: string; icon: React.ComponentType<{ cla
   { id: 'reports', label: 'Reports', icon: FileText },
   { id: 'audit', label: 'Audit Logs', icon: Shield },
   { id: 'security', label: 'Security Settings', icon: Lock },
-  { id: 'roles', label: 'Admin Role Permissions', icon: KeyRound }
+  { id: 'roles', label: 'Admin Role Permissions', icon: KeyRound },
+  { id: 'support', label: 'Support Inbox', icon: MessageSquare }
 ];
+
+const MODULES = import.meta.env.PROD
+  ? ALL_MODULES.filter((item) => ['users', 'audit', 'security', 'roles', 'support'].includes(item.id))
+  : ALL_MODULES;
 
 export function AdminDashboard({
   user,
@@ -63,7 +70,7 @@ export function AdminDashboard({
   onUserUpdated,
   onExitAdmin
 }: AdminDashboardProps) {
-  const [module, setModule] = useState<AdminModule>('analytics');
+  const [module, setModule] = useState<AdminModule>(import.meta.env.PROD ? 'support' : 'analytics');
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
@@ -79,6 +86,11 @@ export function AdminDashboard({
   const [ticketPage, setTicketPage] = useState(1);
 
   const [usersList, setUsersList] = useState<UserProfile[]>([]);
+  const [supportInbox, setSupportInbox] = useState<SupportTicketItem[]>([]);
+  const [supportPagination, setSupportPagination] = useState<PaginationMeta | null>(null);
+  const [supportPage, setSupportPage] = useState(1);
+  const [supportStatus, setSupportStatus] = useState('');
+  const [supportBusyId, setSupportBusyId] = useState<string | null>(null);
   const [payments, setPayments] = useState<{ gatewayStatus: string; transactions: any[]; pagination?: PaginationMeta } | null>(null);
   const [withdrawalsAdmin, setWithdrawalsAdmin] = useState<any[]>([]);
   const [paymentsPage, setPaymentsPage] = useState(1);
@@ -135,6 +147,13 @@ export function AdminDashboard({
       } else if (module === 'users') {
         const data = await apiFetch<{ users: UserProfile[] }>('/api/admin/users');
         setUsersList(data.users);
+      } else if (module === 'support') {
+        const statusQuery = supportStatus ? `&status=${encodeURIComponent(supportStatus)}` : '';
+        const data = await apiFetch<{ tickets: SupportTicketItem[]; pagination: PaginationMeta }>(
+          `/api/admin/support?page=${supportPage}&limit=25${statusQuery}`
+        );
+        setSupportInbox(data.tickets);
+        setSupportPagination(data.pagination);
       } else if (module === 'payments') {
         const [data, wData] = await Promise.all([
           apiFetch<any>(`/api/admin/payments?page=${paymentsPage}&limit=20`),
@@ -161,7 +180,7 @@ export function AdminDashboard({
     } finally {
       setLoadingModule(false);
     }
-  }, [isAdmin, module, ticketQuery, ticketPage, paymentsPage, auditPage, resultForm.drawId]);
+  }, [isAdmin, module, ticketQuery, ticketPage, paymentsPage, auditPage, supportPage, supportStatus, resultForm.drawId]);
 
   useEffect(() => {
     loadModuleData();
@@ -187,6 +206,23 @@ export function AdminDashboard({
       setAuthError(err instanceof Error ? err.message : 'Login failed');
     } finally {
       setAuthBusy(false);
+    }
+  };
+
+  const handleSupportStatusChange = async (ticketId: string, status: string) => {
+    setSupportBusyId(ticketId);
+    setModuleError(null);
+    try {
+      const result = await apiFetch<{ ticket: SupportTicketItem }>(`/api/admin/support/${ticketId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status })
+      });
+      setNotice('Support request status updated.');
+      await loadModuleData();
+    } catch (err) {
+      setModuleError(err instanceof Error ? err.message : 'Unable to update support request.');
+    } finally {
+      setSupportBusyId(null);
     }
   };
 
@@ -500,14 +536,14 @@ export function AdminDashboard({
         <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-white/10">
           <div>
             <span className="text-[10px] font-bold uppercase tracking-[0.22em] text-[#D8B66D]">
-              LUCKORA Institutional Operations • Prototype Mode
+              {import.meta.env.PROD ? 'LUCKORA Pre-Launch Operations' : 'LUCKORA Institutional Operations • Development Preview'}
             </span>
             <h1 className="font-display text-xl sm:text-2xl font-bold text-[#F5F2EA] mt-0.5">
               {MODULES.find((m) => m.id === module)?.label}
             </h1>
           </div>
           <div className="px-3 py-1.5 rounded-xl bg-[#15161B] border border-[#D8B66D]/25 text-xs text-[#F2D99B]">
-            Real-Money Gateways Locked • Immutable Audit Active
+            {import.meta.env.PROD ? 'Draws and prizes unavailable before licensing' : 'Development simulation • audit active'}
           </div>
         </div>
 
@@ -800,8 +836,8 @@ export function AdminDashboard({
                   <th className="py-2 pr-4">Name</th>
                   <th className="py-2 pr-4">Email</th>
                   <th className="py-2 pr-4">Role</th>
-                  <th className="py-2 pr-4">KYC Status</th>
-                  <th className="py-2">Actions</th>
+                  <th className="py-2 pr-4">{import.meta.env.PROD ? 'Email Status' : 'KYC Status'}</th>
+                  {!import.meta.env.PROD && <th className="py-2">Actions</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/5">
@@ -810,20 +846,103 @@ export function AdminDashboard({
                     <td className="py-2.5 pr-4 font-medium">{u.fullName}</td>
                     <td className="py-2.5 pr-4 text-[#A6A39B]">{u.email}</td>
                     <td className="py-2.5 pr-4 text-[#F2D99B]">{u.role}</td>
-                    <td className="py-2.5 pr-4">{u.kycStatus}</td>
-                    <td className="py-2.5 flex gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => handleUpdateKyc(u.id, 'VERIFIED_DEMO')}
-                        className="min-h-[34px] px-2.5 py-1 rounded bg-[#35B879]/15 text-[#35B879] text-[10px] font-semibold cursor-pointer"
-                      >
-                        Approve Demo KYC
-                      </button>
-                    </td>
+                    <td className="py-2.5 pr-4">{import.meta.env.PROD ? (u.emailVerified ? 'Verified' : 'Unverified') : u.kycStatus}</td>
+                    {!import.meta.env.PROD && (
+                      <td className="py-2.5 flex gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleUpdateKyc(u.id, 'VERIFIED_DEMO')}
+                          className="min-h-[34px] px-2.5 py-1 rounded bg-[#35B879]/15 text-[#35B879] text-[10px] font-semibold cursor-pointer"
+                        >
+                          Approve Demo KYC
+                        </button>
+                      </td>
+                    )}
                   </tr>
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+
+        {module === 'support' && (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <span className="text-xs text-[#A6A39B]">
+                {supportPagination ? `${supportPagination.total} support requests` : 'Support requests'}
+              </span>
+              <label className="text-xs text-[#A6A39B]">
+                Filter
+                <select
+                  aria-label="Filter support requests by status"
+                  value={supportStatus}
+                  onChange={(event) => {
+                    setSupportStatus(event.target.value);
+                    setSupportPage(1);
+                  }}
+                  className="ml-2 min-h-[38px] px-2.5 rounded-lg bg-[#0B0C10] border border-[#D8B66D]/30 text-[#F2D99B]"
+                >
+                  <option value="">All requests</option>
+                  <option value="OPEN">Open</option>
+                  <option value="IN_REVIEW">In review</option>
+                  <option value="RESOLVED">Resolved</option>
+                </select>
+              </label>
+            </div>
+            {supportInbox.length === 0 ? (
+              <div className="luxury-panel rounded-2xl p-6 text-sm text-[#A6A39B]">No support requests yet.</div>
+            ) : supportInbox.map((ticket) => (
+              <article key={ticket.id} className="luxury-panel rounded-2xl p-5 sm:p-6 space-y-3">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h2 className="font-display text-lg font-bold text-[#F5F2EA]">{ticket.subject}</h2>
+                    <div className="mt-1 text-xs text-[#A6A39B]">
+                      {ticket.user_name} · {ticket.user_email} · {formatDateTime(ticket.created_at)}
+                    </div>
+                  </div>
+                  <label className="text-xs text-[#A6A39B]">
+                    Status
+                    <select
+                      aria-label={`Status for ${ticket.subject}`}
+                      value={ticket.status}
+                      disabled={supportBusyId === ticket.id}
+                      onChange={(event) => handleSupportStatusChange(ticket.id, event.target.value)}
+                      className="ml-2 min-h-[38px] px-2.5 rounded-lg bg-[#0B0C10] border border-[#D8B66D]/30 text-[#F2D99B] disabled:opacity-50"
+                    >
+                      <option value="OPEN">Open</option>
+                      <option value="IN_REVIEW">In review</option>
+                      <option value="RESOLVED">Resolved</option>
+                    </select>
+                  </label>
+                </div>
+                <p className="text-sm text-[#D9D6CF] whitespace-pre-wrap break-words">{ticket.message}</p>
+              </article>
+            ))}
+            {supportPagination && supportPagination.totalPages > 1 && (
+              <div className="flex items-center justify-between pt-2 text-xs">
+                <span className="text-[#A6A39B] tabular-nums">
+                  Page {supportPagination.page} of {supportPagination.totalPages}
+                </span>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    disabled={supportPagination.page <= 1}
+                    onClick={() => setSupportPage(supportPagination.page - 1)}
+                    className="min-h-[40px] px-3 rounded-xl bg-[#15161B] border border-white/10 disabled:opacity-40 cursor-pointer"
+                  >
+                    Previous
+                  </button>
+                  <button
+                    type="button"
+                    disabled={supportPagination.page >= supportPagination.totalPages}
+                    onClick={() => setSupportPage(supportPagination.page + 1)}
+                    className="min-h-[40px] px-3 rounded-xl bg-[#15161B] border border-white/10 disabled:opacity-40 cursor-pointer"
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
 

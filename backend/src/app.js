@@ -192,6 +192,7 @@ function isSameOriginRequest(req) {
 
 export function createApp(db, realtime) {
   const app = express();
+  const productionPrelaunch = process.env.NODE_ENV === 'production';
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
 
@@ -240,19 +241,21 @@ export function createApp(db, realtime) {
   app.get('/api/health', (_req, res) => {
     try {
       db.prepare('SELECT 1 AS ok').get();
-      const activeDraw = getActiveDraw(db);
+      const activeDraw = productionPrelaunch ? null : getActiveDraw(db);
       res.json({
         status: 'OK',
         database: 'CONNECTED',
         uptimeSeconds: Math.floor(process.uptime()),
         brand: 'LUCKORA',
-        mode: 'LEGAL_REVIEW_PROTOTYPE',
+        mode: productionPrelaunch ? 'PRELAUNCH_ACCOUNT_SERVICES' : 'LEGAL_REVIEW_PROTOTYPE',
         safeguards: {
+          drawsAvailable: !productionPrelaunch,
           realMoneyPaymentsEnabled: false,
           liveTicketIssuanceEnabled: false,
           realPrizeClaimsEnabled: false,
-          disclaimer:
-            'Simulated prototype for Sri Lankan legal and regulatory review. No real-money purchases, live ticket issuance, or genuine lottery results.'
+          disclaimer: productionPrelaunch
+            ? 'Account services are available. Draws, ticket sales, ticket issuance, and prize claims are unavailable before licensing.'
+            : 'Local development prototype. Draw, ticket, and result data are simulated.'
         },
         activeDraw: activeDraw ? buildDrawCounterSnapshot(activeDraw) : null,
         timestamp: new Date().toISOString()
@@ -264,6 +267,14 @@ export function createApp(db, realtime) {
 
   // Public Draw & Exact Counter Endpoints
   app.get('/api/draws/today', (_req, res) => {
+    if (productionPrelaunch) {
+      return res.json({
+        drawAvailable: false,
+        counter: null,
+        prizes: [],
+        message: 'Draws and prizes will be published after required approvals are in place.'
+      });
+    }
     const sweep = releaseExpiredReservations(db);
     for (const snap of sweep.updatedSnapshots) {
       realtime.broadcastCounter(snap);
@@ -296,6 +307,7 @@ export function createApp(db, realtime) {
   });
 
   app.get('/api/draws', (_req, res) => {
+    if (productionPrelaunch) return res.json({ draws: [], drawAvailable: false });
     const draws = db.prepare('SELECT * FROM draws ORDER BY draw_date DESC, created_at DESC').all();
     res.json({
       draws: draws.map(buildDrawCounterSnapshot)
@@ -303,13 +315,21 @@ export function createApp(db, realtime) {
   });
 
   app.get('/api/stream/counter', (_req, res) => {
-    const activeDraw = getActiveDraw(db);
+    const activeDraw = productionPrelaunch ? null : getActiveDraw(db);
     const snapshot = activeDraw ? buildDrawCounterSnapshot(activeDraw) : null;
     realtime.addSseClient(res, snapshot);
   });
 
   // Public Verified Results (only VERIFIED_DEMO results, paginated)
   app.get('/api/results', (req, res) => {
+    if (productionPrelaunch) {
+      const { page, limit } = parsePagination(req.query, 20, 100);
+      return res.json({
+        results: [],
+        pagination: { page, limit, total: 0, totalPages: 0 },
+        disclaimer: 'Results will be published only after licensed draws take place.'
+      });
+    }
     const { page, limit, offset } = parsePagination(req.query, 20, 100);
     const total = db
       .prepare("SELECT COUNT(*) AS cnt FROM draw_results WHERE verification_status = 'VERIFIED_DEMO'")
@@ -349,6 +369,9 @@ export function createApp(db, realtime) {
 
   // QR & 6-Char Ticket Verification
   app.get('/api/tickets/verify/:code', verifyRateLimit, (req, res) => {
+    if (productionPrelaunch) {
+      return res.status(404).json({ valid: false, message: 'Ticket verification will be available after licensed ticket issuance begins.' });
+    }
     const code = String(req.params.code || '').trim().toUpperCase();
     const drawId = req.query.drawId ? String(req.query.drawId) : null;
 
@@ -417,6 +440,7 @@ export function createApp(db, realtime) {
   });
 
   app.get('/api/tickets/:id/qr.svg', async (req, res) => {
+    if (productionPrelaunch) return res.status(404).send('Ticket not found');
     const ticket = db.prepare('SELECT qr_payload FROM tickets WHERE id = ?').get(req.params.id);
     if (!ticket) {
       return res.status(404).send('Ticket not found');
@@ -660,6 +684,9 @@ export function createApp(db, realtime) {
   });
 
   app.post('/api/account/kyc', auth, writeRateLimit, (req, res) => {
+    if (productionPrelaunch) {
+      return res.status(403).json({ error: 'Identity verification will open only when an approved verification process is available.' });
+    }
     const { documentNumber } = req.body || {};
     const raw = String(documentNumber || '').trim();
     if (raw.length < 6 || raw.length > 24 || !/^[A-Za-z0-9-]+$/.test(raw)) {
@@ -848,6 +875,9 @@ export function createApp(db, realtime) {
   });
 
   app.post('/api/account/bank-accounts', auth, writeRateLimit, (req, res) => {
+    if (productionPrelaunch) {
+      return res.status(403).json({ error: 'Bank details are not collected before an approved payout service is available.' });
+    }
     const bankName = String(req.body?.bankName || '').trim();
     const accountHolderName = String(req.body?.accountHolderName || '').trim();
     const rawNumber = String(req.body?.accountNumber || '').replace(/[\s-]/g, '');
@@ -901,6 +931,9 @@ export function createApp(db, realtime) {
   });
 
   app.patch('/api/account/bank-accounts/:id/default', auth, (req, res) => {
+    if (productionPrelaunch) {
+      return res.status(403).json({ error: 'Bank account management is unavailable before an approved payout service is available.' });
+    }
     const acct = db.prepare('SELECT * FROM bank_accounts WHERE id = ? AND user_id = ?').get(req.params.id, req.user.id);
     if (!acct) return res.status(404).json({ error: 'Bank account not found.' });
 
@@ -917,6 +950,9 @@ export function createApp(db, realtime) {
   });
 
   app.delete('/api/account/bank-accounts/:id', auth, (req, res) => {
+    if (productionPrelaunch) {
+      return res.status(403).json({ error: 'Bank account management is unavailable before an approved payout service is available.' });
+    }
     const acct = db.prepare('SELECT * FROM bank_accounts WHERE id = ? AND user_id = ?').get(req.params.id, req.user.id);
     if (!acct) return res.status(404).json({ error: 'Bank account not found.' });
 
@@ -929,6 +965,9 @@ export function createApp(db, realtime) {
   });
 
   app.post('/api/account/withdrawals', auth, writeRateLimit, (req, res) => {
+    if (productionPrelaunch) {
+      return res.status(403).json({ error: 'Withdrawals are unavailable before licensed prize claims and an approved payout service.' });
+    }
     const { bankAccountId, amount, simulatedAcknowledgement } = req.body || {};
     const idempotencyKey = req.get('Idempotency-Key')?.trim() || null;
     const parsedAmount = Number(amount);
@@ -1079,6 +1118,9 @@ export function createApp(db, realtime) {
 
   // Ticket Reservation & Simulated Issuance (Prototype Only + Idempotency Protected)
   app.post('/api/tickets/reserve', auth, writeRateLimit, (req, res) => {
+    if (productionPrelaunch) {
+      return res.status(403).json({ error: 'Ticket reservations will open only after required approvals are in place.' });
+    }
     const { drawId, quantity } = req.body || {};
     const idempotencyKey = req.get('Idempotency-Key')?.trim() || null;
     if (idempotencyKey && idempotencyKey.length > 100) {
@@ -1109,6 +1151,9 @@ export function createApp(db, realtime) {
   });
 
   app.post('/api/tickets/confirm-simulated', auth, writeRateLimit, (req, res) => {
+    if (productionPrelaunch) {
+      return res.status(403).json({ error: 'Simulated ticket issuance is unavailable in production.' });
+    }
     const { reservationId, simulatedAcknowledgement } = req.body || {};
     const idempotencyKey = req.get('Idempotency-Key')?.trim() || null;
     if (simulatedAcknowledgement !== true) {
@@ -1136,6 +1181,9 @@ export function createApp(db, realtime) {
   });
 
   app.post('/api/tickets/release', auth, writeRateLimit, (req, res) => {
+    if (productionPrelaunch) {
+      return res.status(403).json({ error: 'Ticket reservations are unavailable in production before licensing.' });
+    }
     const { reservationId } = req.body || {};
     if (!reservationId || typeof reservationId !== 'string') {
       return res.status(400).json({ error: 'Reservation ID is required.' });
@@ -1171,6 +1219,19 @@ export function createApp(db, realtime) {
 
   // Admin Dashboard Endpoints (Strict RBAC + Immutable Audit Trail)
   app.get('/api/admin/analytics', auth, requirePermission(db, 'VIEW_ANALYTICS'), (_req, res) => {
+    if (productionPrelaunch) {
+      return res.json({
+        activeDraw: null,
+        draws: [],
+        metrics: {
+          totalCustomers: db.prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'CUSTOMER' AND is_active = 1").get().cnt,
+          pendingKycCount: 0,
+          simulatedSalesValueLkr: 0,
+          activeUnpaidReservationsCount: 0,
+          immutableAuditCount: db.prepare('SELECT COUNT(*) AS cnt FROM audit_logs').get().cnt
+        }
+      });
+    }
     const sweep = releaseExpiredReservations(db);
     for (const snap of sweep.updatedSnapshots) {
       realtime.broadcastCounter(snap);
@@ -1202,11 +1263,15 @@ export function createApp(db, realtime) {
   });
 
   app.get('/api/admin/draws', auth, requirePermission(db, 'MANAGE_DRAWS'), (_req, res) => {
+    if (productionPrelaunch) return res.json({ draws: [] });
     const draws = db.prepare('SELECT * FROM draws ORDER BY draw_date DESC, created_at DESC').all();
     res.json({ draws: draws.map(buildDrawCounterSnapshot) });
   });
 
   app.post('/api/admin/draws', auth, requirePermission(db, 'MANAGE_DRAWS'), (req, res) => {
+    if (productionPrelaunch) {
+      return res.status(403).json({ error: 'Draw setup will open after required licences and approvals are in place.' });
+    }
     const { drawCode, title, drawDate, drawTime, ticketPrice = 40, totalCapacity = 500000, status = 'UPCOMING' } = req.body || {};
     const cleanCode = String(drawCode || '').trim().toUpperCase();
     const cleanTitle = String(title || '').trim();
@@ -1270,6 +1335,9 @@ export function createApp(db, realtime) {
   });
 
   app.patch('/api/admin/draws/:id/status', auth, requirePermission(db, 'MANAGE_DRAWS'), (req, res) => {
+    if (productionPrelaunch) {
+      return res.status(403).json({ error: 'Draw operations are unavailable before required licensing.' });
+    }
     const { status } = req.body || {};
     const validStatuses = ['UPCOMING', 'OPEN', 'LIMITED', 'SOLD OUT', 'CLOSED', 'COMPLETED'];
     if (!validStatuses.includes(status)) {
@@ -1301,6 +1369,13 @@ export function createApp(db, realtime) {
 
   app.get('/api/admin/tickets', auth, requirePermission(db, 'MANAGE_TICKETS'), (req, res) => {
     const { page, limit, offset } = parsePagination(req.query, 25, 100);
+    if (productionPrelaunch) {
+      return res.json({
+        tickets: [],
+        reservations: [],
+        pagination: { page, limit, total: 0, totalPages: 0 }
+      });
+    }
     const search = String(req.query.q || '').trim().toUpperCase();
     const status = String(req.query.status || '').trim();
 
@@ -1346,11 +1421,67 @@ export function createApp(db, realtime) {
   });
 
   app.get('/api/admin/users', auth, requirePermission(db, 'MANAGE_USERS'), (_req, res) => {
-    const users = db.prepare('SELECT * FROM users ORDER BY created_at DESC LIMIT 200').all();
+    const users = productionPrelaunch
+      ? db.prepare(`SELECT * FROM users WHERE is_active = 1 AND id NOT IN ('usr_customer_demo', 'usr_super_admin', 'usr_draw_operator', 'usr_finance_auditor') ORDER BY created_at DESC LIMIT 200`).all()
+      : db.prepare('SELECT * FROM users ORDER BY created_at DESC LIMIT 200').all();
     res.json({ users: users.map(sanitizeUser) });
   });
 
+  app.get('/api/admin/support', auth, requirePermission(db, 'MANAGE_SUPPORT'), (req, res) => {
+    const { page, limit, offset } = parsePagination(req.query, 25, 100);
+    const status = String(req.query.status || '').trim();
+    const total = db.prepare(`
+      SELECT COUNT(*) AS cnt
+      FROM support_tickets s JOIN users u ON u.id = s.user_id
+      WHERE u.is_active = 1 AND (? = '' OR s.status = ?)
+    `).get(status, status).cnt;
+    const tickets = db.prepare(`
+      SELECT s.id, s.user_id, s.subject, s.message, s.status, s.created_at,
+             u.email AS user_email, u.full_name AS user_name
+      FROM support_tickets s JOIN users u ON u.id = s.user_id
+      WHERE u.is_active = 1 AND (? = '' OR s.status = ?)
+      ORDER BY CASE s.status WHEN 'OPEN' THEN 0 WHEN 'IN_REVIEW' THEN 1 ELSE 2 END,
+               s.created_at DESC
+      LIMIT ? OFFSET ?
+    `).all(status, status, limit, offset);
+    res.json({ tickets, pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) } });
+  });
+
+  app.patch('/api/admin/support/:id', auth, requirePermission(db, 'MANAGE_SUPPORT'), writeRateLimit, (req, res) => {
+    const status = String(req.body?.status || '').trim();
+    if (!['OPEN', 'IN_REVIEW', 'RESOLVED'].includes(status)) {
+      return res.status(400).json({ error: 'Status must be OPEN, IN_REVIEW, or RESOLVED.' });
+    }
+    const ticket = db.prepare('SELECT * FROM support_tickets WHERE id = ?').get(req.params.id);
+    if (!ticket) return res.status(404).json({ error: 'Support request not found.' });
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare('UPDATE support_tickets SET status = ? WHERE id = ?').run(status, ticket.id);
+      recordAuditLog(db, {
+        actor: req.user,
+        action: 'SUPPORT_REQUEST_STATUS_UPDATED',
+        entityType: 'SUPPORT_TICKET',
+        entityId: ticket.id,
+        details: { previous: ticket.status, next: status },
+        ipAddress: req.ip
+      });
+      db.exec('COMMIT');
+    } catch {
+      db.exec('ROLLBACK');
+      return res.status(500).json({ error: 'Unable to update support request.' });
+    }
+    const updated = db.prepare(`
+      SELECT s.id, s.user_id, s.subject, s.message, s.status, s.created_at,
+             u.email AS user_email, u.full_name AS user_name
+      FROM support_tickets s JOIN users u ON u.id = s.user_id WHERE s.id = ?
+    `).get(ticket.id);
+    res.json({ ticket: updated });
+  });
+
   app.patch('/api/admin/users/:id/kyc', auth, requirePermission(db, 'MANAGE_USERS'), (req, res) => {
+    if (productionPrelaunch) {
+      return res.status(403).json({ error: 'Identity checks will open with an approved verification process.' });
+    }
     const { kycStatus } = req.body || {};
     if (!['UNVERIFIED', 'PENDING_REVIEW', 'VERIFIED_DEMO'].includes(kycStatus)) {
       return res.status(400).json({ error: 'Invalid KYC status.' });
@@ -1373,6 +1504,13 @@ export function createApp(db, realtime) {
 
   app.get('/api/admin/payments', auth, requirePermission(db, 'MONITOR_PAYMENTS'), (req, res) => {
     const { page, limit, offset } = parsePagination(req.query, 25, 100);
+    if (productionPrelaunch) {
+      return res.json({
+        gatewayStatus: 'NOT_AVAILABLE_BEFORE_LICENSING',
+        transactions: [],
+        pagination: { page, limit, total: 0, totalPages: 0 }
+      });
+    }
     const total = db.prepare('SELECT COUNT(*) AS cnt FROM transactions').get().cnt;
 
     const txs = db
@@ -1393,6 +1531,7 @@ export function createApp(db, realtime) {
   });
 
   app.get('/api/admin/withdrawals', auth, requirePermission(db, 'MONITOR_PAYMENTS'), (_req, res) => {
+    if (productionPrelaunch) return res.json({ withdrawals: [] });
     const rows = db
       .prepare(`
         SELECT w.*, u.email AS user_email, u.full_name AS user_name, b.bank_name, b.account_number_masked, b.branch_name
@@ -1407,6 +1546,9 @@ export function createApp(db, realtime) {
   });
 
   app.patch('/api/admin/withdrawals/:id', auth, requirePermission(db, 'MONITOR_PAYMENTS'), (req, res) => {
+    if (productionPrelaunch) {
+      return res.status(403).json({ error: 'Payout operations are unavailable before licensing and payment approval.' });
+    }
     const { status } = req.body || {};
     if (!['SIMULATED_SETTLED', 'CANCELLED_DEMO'].includes(status)) {
       return res.status(400).json({ error: 'Status must be SIMULATED_SETTLED or CANCELLED_DEMO.' });
@@ -1430,6 +1572,7 @@ export function createApp(db, realtime) {
   });
 
   app.get('/api/admin/prizes', auth, requirePermission(db, 'MANAGE_PRIZES'), (_req, res) => {
+    if (productionPrelaunch) return res.json({ prizes: [] });
     const prizes = db
       .prepare(`
         SELECT p.*, d.draw_code
@@ -1442,6 +1585,9 @@ export function createApp(db, realtime) {
   });
 
   app.patch('/api/admin/prizes/:id', auth, requirePermission(db, 'MANAGE_PRIZES'), (req, res) => {
+    if (productionPrelaunch) {
+      return res.status(403).json({ error: 'Prize setup will open after required licences and approvals are in place.' });
+    }
     const { title, subtitle, description, displayValue, approvalStatus } = req.body || {};
     const validApproval = ['PENDING_LEGAL_APPROVAL', 'APPROVED_DEMO', 'DRAFT_CONCEPT'];
     if (approvalStatus !== undefined && !validApproval.includes(approvalStatus)) {
@@ -1485,6 +1631,9 @@ export function createApp(db, realtime) {
   });
 
   app.post('/api/admin/results', auth, requirePermission(db, 'PUBLISH_RESULTS'), (req, res) => {
+    if (productionPrelaunch) {
+      return res.status(403).json({ error: 'Results cannot be published before licensed draws take place.' });
+    }
     const { drawId, firstTicketCode, secondTicketCode, thirdTicketCode } = req.body || {};
     const codes = [firstTicketCode, secondTicketCode, thirdTicketCode].map((c) => String(c || '').trim().toUpperCase());
     if (codes.some((c) => !/^[A-Z0-9]{6}$/.test(c))) {
@@ -1527,6 +1676,14 @@ export function createApp(db, realtime) {
   });
 
   app.get('/api/admin/reports/inventory', auth, requirePermission(db, 'VIEW_REPORTS'), (req, res) => {
+    if (productionPrelaunch) {
+      if (req.query.format === 'csv') {
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="luckora-inventory-report.csv"');
+        return res.send('DrawCode,DrawDate,Status,TotalCapacity,ConfirmedIssued,TicketsRemaining,UnpaidReservations,PercentageSold,LastUpdatedAt\n');
+      }
+      return res.json({ generatedAt: new Date().toISOString(), draws: [] });
+    }
     const draws = db.prepare('SELECT * FROM draws ORDER BY draw_date DESC').all().map(buildDrawCounterSnapshot);
     if (req.query.format === 'csv') {
       const header = 'DrawCode,DrawDate,Status,TotalCapacity,ConfirmedIssued,TicketsRemaining,UnpaidReservations,PercentageSold,LastUpdatedAt\n';
@@ -1554,9 +1711,12 @@ export function createApp(db, realtime) {
 
   app.get('/api/admin/audit-logs', auth, requirePermission(db, 'VIEW_AUDIT_LOGS'), (req, res) => {
     const { page, limit, offset } = parsePagination(req.query, 30, 100);
-    const total = db.prepare('SELECT COUNT(*) AS cnt FROM audit_logs').get().cnt;
+    const where = productionPrelaunch
+      ? "WHERE actor_id IS NULL OR actor_id NOT IN ('usr_customer_demo', 'usr_super_admin', 'usr_draw_operator', 'usr_finance_auditor')"
+      : '';
+    const total = db.prepare(`SELECT COUNT(*) AS cnt FROM audit_logs ${where}`).get().cnt;
     const logs = db
-      .prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT ? OFFSET ?')
+      .prepare(`SELECT * FROM audit_logs ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
       .all(limit, offset);
     res.json({
       immutableEnforced: true,

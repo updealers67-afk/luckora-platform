@@ -117,6 +117,9 @@ export interface PaginationMeta {
 
 export interface SupportTicketItem {
   id: string;
+  user_id?: string;
+  user_email?: string;
+  user_name?: string;
   subject: string;
   message: string;
   status: string;

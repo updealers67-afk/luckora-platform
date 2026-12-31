@@ -11,6 +11,18 @@ export function ResultsPage({ results }: { results: DrawResultItem[] }) {
 
   const latest = results[0] || null;
 
+  if (import.meta.env.PROD && !latest) {
+    return (
+      <section className="luxury-panel rounded-2xl p-6 sm:p-8 space-y-3">
+        <span className="text-[11px] font-semibold uppercase tracking-[0.22em] text-[#D8B66D]">Results</span>
+        <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#F5F2EA]">No results published</h1>
+        <p className="max-w-2xl text-sm text-[#A6A39B] leading-relaxed">
+          Ticket verification and results will be available after licensed draws begin. LUCKORA does not have active tickets or results at this time.
+        </p>
+      </section>
+    );
+  }
+
   const handleVerify = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = lookupCode.trim().toUpperCase();

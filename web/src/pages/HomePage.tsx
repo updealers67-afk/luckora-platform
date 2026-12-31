@@ -24,6 +24,54 @@ export function HomePage({
   onNavigate,
   onOpenReserveModal
 }: HomePageProps) {
+  if (!counter) {
+    return (
+      <div className="space-y-8 sm:space-y-10">
+        <section className="relative rounded-3xl bg-[#15161B] border border-[#D8B66D]/20 p-6 sm:p-10 lg:p-12 overflow-hidden">
+          <div
+            className="pointer-events-none absolute -top-32 -left-32 w-96 h-96 rounded-full opacity-15"
+            style={{ background: 'radial-gradient(circle, #D8B66D 0%, transparent 70%)' }}
+          />
+          <div className="relative z-10 max-w-3xl space-y-6">
+            <span className="inline-flex items-center px-3 py-1 rounded-full bg-[#D8B66D]/15 border border-[#D8B66D]/40 text-[#F2D99B] text-[11px] font-bold tracking-[0.2em] uppercase">
+              LUCKORA Account Services
+            </span>
+            <div>
+              <h1 className="font-display text-3xl sm:text-5xl font-bold tracking-wide text-[#F5F2EA] leading-tight">
+                We&apos;re preparing for launch.
+              </h1>
+              <p className="mt-4 text-sm sm:text-base text-[#A6A39B] max-w-2xl leading-relaxed">
+                Create an account or contact our support team. Draws, tickets, payments, and prizes will appear only after the required licences and approvals are in place.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-3">
+              <button
+                type="button"
+                onClick={() => onNavigate('profile')}
+                className="px-6 py-3.5 rounded-xl bg-[#D8B66D] hover:bg-[#F2D99B] text-[#0B0C10] font-bold text-sm tracking-wide transition cursor-pointer"
+              >
+                Create or access account
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('support')}
+                className="px-5 py-3.5 rounded-xl bg-[#1D1E24] hover:bg-[#1D1E24]/80 border border-[#D8B66D]/30 text-[#F5F2EA] font-semibold text-sm transition cursor-pointer"
+              >
+                Contact support
+              </button>
+            </div>
+          </div>
+        </section>
+        <section className="luxury-panel rounded-2xl p-5 sm:p-7">
+          <h2 className="font-display text-xl font-bold text-[#F5F2EA]">What&apos;s available now</h2>
+          <p className="mt-2 text-sm text-[#A6A39B] leading-relaxed">
+            Account registration, email verification, password recovery, profile settings, and support are available. Ticket and prize activity will start only after licensing.
+          </p>
+        </section>
+      </div>
+    );
+  }
+
   const previewTicket: DigitalTicket = sampleTicket || {
     id: 'tkt_demo_01',
     drawId: counter?.drawId || 'draw_2026_12_05',
@@ -57,7 +105,7 @@ export function HomePage({
             <div className="flex flex-wrap items-center gap-2.5">
               <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#D8B66D]/15 border border-[#D8B66D]/40 text-[#F2D99B] text-[11px] font-bold tracking-[0.2em] uppercase">
                 <Sparkles className="w-3.5 h-3.5" />
-                Demo Status: Active Prototype
+                Development Preview
               </span>
               {counter && <DrawStatusBadge status={counter.status} />}
             </div>

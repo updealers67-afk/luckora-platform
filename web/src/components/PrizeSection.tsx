@@ -3,6 +3,18 @@ import { Award, Crown, Medal, Shield } from 'lucide-react';
 import { PrizeItem } from '../types';
 
 export function PrizeSection({ prizes }: { prizes: PrizeItem[] }) {
+  if (prizes.length === 0) {
+    return (
+      <section aria-label="Prize Information" className="luxury-panel rounded-2xl p-5 sm:p-7">
+        <span className="text-[11px] font-semibold uppercase tracking-[0.22em] text-[#D8B66D]">Prize information</span>
+        <h2 className="mt-1 font-display text-xl font-bold text-[#F5F2EA]">Not published yet</h2>
+        <p className="mt-2 text-sm text-[#A6A39B] leading-relaxed">
+          Prize details will be published only after required licences, terms, and approvals are confirmed.
+        </p>
+      </section>
+    );
+  }
+
   const getTierStyle = (tier: PrizeItem['tier']) => {
     if (tier === 'FIRST') {
       return {

@@ -282,13 +282,77 @@ export function createDatabase(dbPath) {
       ON auth_action_tokens(user_id, purpose, created_at DESC);
   `);
 
-  seedInitialData(db);
-  seedWalletDemoData(db);
   if (process.env.NODE_ENV === 'production') {
+    seedProductionControlPlane(db);
     disableSeededDemoAccounts(db);
     bootstrapInitialAdmin(db);
+  } else {
+    seedInitialData(db);
+    seedWalletDemoData(db);
   }
+  ensureSupportPermissions(db);
   return db;
+}
+
+function ensureSupportPermissions(db) {
+  const insert = db.prepare('INSERT OR IGNORE INTO role_permissions (role, permission, allowed) VALUES (?, ?, ?)');
+  insert.run('SUPER_ADMIN', 'MANAGE_SUPPORT', 1);
+  insert.run('DRAW_OPERATOR', 'MANAGE_SUPPORT', 0);
+  insert.run('FINANCE_AUDITOR', 'MANAGE_SUPPORT', 0);
+  insert.run('SUPPORT_AGENT', 'MANAGE_SUPPORT', 1);
+}
+
+function seedProductionControlPlane(db) {
+  const now = new Date().toISOString();
+  const settings = [
+    ['real_money_payments_enabled', 'false', 'Real-money payment gateways require applicable licences and payment-provider approval.', 1],
+    ['live_ticket_issuance_enabled', 'false', 'Statutory ticket issuance is unavailable before licensing.', 1],
+    ['real_prize_claims_enabled', 'false', 'Prize claims are unavailable before licensing.', 1],
+    ['unique_ticket_constraint', 'ENFORCED_DB_UNIQUE(draw_id, ticket_code)', 'Database-level uniqueness for ticket codes.', 1],
+    ['reservation_ttl_minutes', '15', 'Reservation hold window.', 0]
+  ];
+  const insertSetting = db.prepare(`
+    INSERT OR IGNORE INTO security_settings (key, value, description, locked_by_prototype_policy, updated_at)
+    VALUES (?, ?, ?, ?, ?)
+  `);
+  for (const [key, value, description, locked] of settings) {
+    insertSetting.run(key, value, description, locked, now);
+  }
+
+  const permissions = [
+    ['SUPER_ADMIN', 'VIEW_ANALYTICS', 1], ['SUPER_ADMIN', 'MANAGE_DRAWS', 1],
+    ['SUPER_ADMIN', 'MANAGE_TICKETS', 1], ['SUPER_ADMIN', 'MANAGE_USERS', 1],
+    ['SUPER_ADMIN', 'MONITOR_PAYMENTS', 1], ['SUPER_ADMIN', 'MANAGE_PRIZES', 1],
+    ['SUPER_ADMIN', 'PUBLISH_RESULTS', 1], ['SUPER_ADMIN', 'VIEW_REPORTS', 1],
+    ['SUPER_ADMIN', 'VIEW_AUDIT_LOGS', 1], ['SUPER_ADMIN', 'MANAGE_SECURITY', 1],
+    ['SUPER_ADMIN', 'MANAGE_ROLES', 1],
+    ['DRAW_OPERATOR', 'VIEW_ANALYTICS', 1], ['DRAW_OPERATOR', 'MANAGE_DRAWS', 1],
+    ['DRAW_OPERATOR', 'MANAGE_TICKETS', 1], ['DRAW_OPERATOR', 'MANAGE_USERS', 0],
+    ['DRAW_OPERATOR', 'MONITOR_PAYMENTS', 0], ['DRAW_OPERATOR', 'MANAGE_PRIZES', 1],
+    ['DRAW_OPERATOR', 'PUBLISH_RESULTS', 1], ['DRAW_OPERATOR', 'VIEW_REPORTS', 1],
+    ['DRAW_OPERATOR', 'VIEW_AUDIT_LOGS', 1], ['DRAW_OPERATOR', 'MANAGE_SECURITY', 0],
+    ['DRAW_OPERATOR', 'MANAGE_ROLES', 0],
+    ['FINANCE_AUDITOR', 'VIEW_ANALYTICS', 1], ['FINANCE_AUDITOR', 'MANAGE_DRAWS', 0],
+    ['FINANCE_AUDITOR', 'MANAGE_TICKETS', 1], ['FINANCE_AUDITOR', 'MANAGE_USERS', 0],
+    ['FINANCE_AUDITOR', 'MONITOR_PAYMENTS', 1], ['FINANCE_AUDITOR', 'MANAGE_PRIZES', 0],
+    ['FINANCE_AUDITOR', 'PUBLISH_RESULTS', 0], ['FINANCE_AUDITOR', 'VIEW_REPORTS', 1],
+    ['FINANCE_AUDITOR', 'VIEW_AUDIT_LOGS', 1], ['FINANCE_AUDITOR', 'MANAGE_SECURITY', 0],
+    ['FINANCE_AUDITOR', 'MANAGE_ROLES', 0],
+    ['SUPER_ADMIN', 'MANAGE_SUPPORT', 1], ['DRAW_OPERATOR', 'MANAGE_SUPPORT', 0],
+    ['FINANCE_AUDITOR', 'MANAGE_SUPPORT', 0], ['SUPPORT_AGENT', 'MANAGE_SUPPORT', 1],
+    ['SUPPORT_AGENT', 'VIEW_ANALYTICS', 1], ['SUPPORT_AGENT', 'MANAGE_DRAWS', 0],
+    ['SUPPORT_AGENT', 'MANAGE_TICKETS', 1], ['SUPPORT_AGENT', 'MANAGE_USERS', 1],
+    ['SUPPORT_AGENT', 'MONITOR_PAYMENTS', 0], ['SUPPORT_AGENT', 'MANAGE_PRIZES', 0],
+    ['SUPPORT_AGENT', 'PUBLISH_RESULTS', 0], ['SUPPORT_AGENT', 'VIEW_REPORTS', 0],
+    ['SUPPORT_AGENT', 'VIEW_AUDIT_LOGS', 0], ['SUPPORT_AGENT', 'MANAGE_SECURITY', 0],
+    ['SUPPORT_AGENT', 'MANAGE_ROLES', 0]
+  ];
+  const insertPermission = db.prepare(`
+    INSERT OR IGNORE INTO role_permissions (role, permission, allowed) VALUES (?, ?, ?)
+  `);
+  for (const [role, permission, allowed] of permissions) {
+    insertPermission.run(role, permission, allowed);
+  }
 }
 
 function disableSeededDemoAccounts(db) {
@@ -592,6 +656,12 @@ function seedInitialData(db) {
     ['SUPPORT_AGENT', 'MANAGE_SECURITY', 0],
     ['SUPPORT_AGENT', 'MANAGE_ROLES', 0]
   ];
+  permissions.push(
+    ['SUPER_ADMIN', 'MANAGE_SUPPORT', 1],
+    ['DRAW_OPERATOR', 'MANAGE_SUPPORT', 0],
+    ['FINANCE_AUDITOR', 'MANAGE_SUPPORT', 0],
+    ['SUPPORT_AGENT', 'MANAGE_SUPPORT', 1]
+  );
 
   const insertPerm = db.prepare('INSERT INTO role_permissions (role, permission, allowed) VALUES (?, ?, ?)');
   for (const [role, perm, allowed] of permissions) {

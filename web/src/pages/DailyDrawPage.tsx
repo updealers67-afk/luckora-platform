@@ -23,6 +23,18 @@ export function DailyDrawPage({
   streamConnected,
   onOpenReserveModal
 }: DailyDrawPageProps) {
+  if (!counter) {
+    return (
+      <section className="luxury-panel rounded-2xl p-6 sm:p-8 space-y-3">
+        <span className="text-[11px] font-semibold uppercase tracking-[0.22em] text-[#D8B66D]">Draw availability</span>
+        <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#F5F2EA]">No draw is open</h1>
+        <p className="max-w-2xl text-sm text-[#A6A39B] leading-relaxed">
+          Draw schedules and ticket information will be published after the required licences and approvals are in place.
+        </p>
+      </section>
+    );
+  }
+
   return (
     <div className="space-y-10">
       <div className="flex flex-wrap items-end justify-between gap-4">

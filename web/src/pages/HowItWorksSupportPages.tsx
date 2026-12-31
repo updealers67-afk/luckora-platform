@@ -4,6 +4,18 @@ import { apiFetch } from '../api';
 import { SupportTicketItem, UserProfile } from '../types';
 
 export function HowItWorksPage() {
+  if (import.meta.env.PROD) {
+    return (
+      <section className="luxury-panel rounded-2xl p-6 sm:p-8 space-y-3">
+        <span className="text-[11px] font-semibold uppercase tracking-[0.22em] text-[#D8B66D]">Launch information</span>
+        <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#F5F2EA]">How LUCKORA works</h1>
+        <p className="max-w-2xl text-sm text-[#A6A39B] leading-relaxed">
+          LUCKORA account services are available now. Draw schedules, ticket purchases, results, and prizes will be published only after the required licences and approvals are confirmed.
+        </p>
+      </section>
+    );
+  }
+
   const pillars = [
     {
       icon: Database,
@@ -105,7 +117,7 @@ export function SupportPage({
       });
       setSubject('');
       setMessage('');
-      setStatusMsg('Support inquiry logged in the prototype desk.');
+      setStatusMsg('Your support request was received.');
       onSubmitted();
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : 'Unable to submit inquiry.');
@@ -141,7 +153,7 @@ export function SupportPage({
               required
               value={subject}
               onChange={(e) => setSubject(e.target.value)}
-              placeholder="e.g., Ticket verification or legal review question"
+              placeholder="Tell us how we can help"
               className="w-full px-3.5 py-2.5 rounded-xl bg-[#0B0C10] border border-[#D8B66D]/25 text-sm text-[#F5F2EA] focus:outline-none focus:border-[#D8B66D]"
             />
           </div>

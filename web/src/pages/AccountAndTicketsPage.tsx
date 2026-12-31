@@ -106,7 +106,7 @@ export function AccountAndTicketsPage({
   const verificationRequestRef = useRef<Promise<{ token: string; user: UserProfile }> | null>(null);
 
   const [tab, setTab] = useState<'tickets' | 'withdraw' | 'history' | 'profile' | 'kyc' | 'notifications' | 'settings'>(
-    initialTab === 'tickets' ? 'tickets' : initialTab === 'history' ? 'history' : 'profile'
+    import.meta.env.PROD ? 'profile' : initialTab === 'tickets' ? 'tickets' : initialTab === 'history' ? 'history' : 'profile'
   );
   const [kycDoc, setKycDoc] = useState('');
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -612,6 +612,9 @@ export function AccountAndTicketsPage({
     { id: 'notifications', label: 'Notifications', icon: Bell },
     { id: 'settings', label: 'Language & Privacy', icon: Globe }
   ] as const;
+  const visibleSubTabs = import.meta.env.PROD
+    ? subTabs.filter((item) => ['profile', 'notifications', 'settings'].includes(item.id))
+    : subTabs;
 
   const summary = wallet?.summary || {
     totalEarningsLkr: 0,
@@ -633,30 +636,36 @@ export function AccountAndTicketsPage({
             <span className="px-2.5 py-0.5 rounded-full bg-[#D8B66D]/15 border border-[#D8B66D]/35 text-[#F2D99B] text-[10px] font-semibold">
               {user.role}
             </span>
-            <span className="px-2.5 py-0.5 rounded-full bg-[#35B879]/15 border border-[#35B879]/35 text-[#35B879] text-[10px] font-semibold">
-              KYC: {user.kycStatus}
-            </span>
+            {import.meta.env.PROD ? (
+              <span className="px-2.5 py-0.5 rounded-full bg-[#35B879]/15 border border-[#35B879]/35 text-[#35B879] text-[10px] font-semibold">
+                {user.emailVerified ? 'Email verified' : 'Email not verified'}
+              </span>
+            ) : (
+              <span className="px-2.5 py-0.5 rounded-full bg-[#35B879]/15 border border-[#35B879]/35 text-[#35B879] text-[10px] font-semibold">
+                KYC preview: {user.kycStatus}
+              </span>
+            )}
           </div>
           <div className="text-xs text-[#A6A39B] mt-1 break-all">
             {user.email} • {user.phone}
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
-          <button
+          {!import.meta.env.PROD && <button
             type="button"
             onClick={() => setTab('withdraw')}
             className="min-h-[44px] px-4 py-2 rounded-xl bg-[#15161B] border border-[#D8B66D]/35 text-xs font-bold text-[#F2D99B] inline-flex items-center gap-1.5 cursor-pointer"
           >
             <Wallet className="w-3.5 h-3.5 text-[#D8B66D]" />
             <span className="tabular-nums">Earnings: Rs. {formatExactInt(summary.totalEarningsLkr)}</span>
-          </button>
-          <button
+          </button>}
+          {!import.meta.env.PROD && <button
             type="button"
             onClick={onOpenReserveModal}
             className="min-h-[44px] px-4 py-2 rounded-xl bg-[#D8B66D] text-[#0B0C10] text-xs font-bold cursor-pointer"
           >
             Simulate Ticket
-          </button>
+          </button>}
           <button
             type="button"
             onClick={onLogout}
@@ -668,7 +677,7 @@ export function AccountAndTicketsPage({
       </div>
 
       <div className="flex flex-wrap gap-2">
-        {subTabs.map((t) => {
+        {visibleSubTabs.map((t) => {
           const Icon = t.icon;
           const active = tab === t.id;
           return (

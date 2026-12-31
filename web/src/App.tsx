@@ -119,7 +119,7 @@ export function App() {
   const loadPublicData = useCallback(async () => {
     try {
       const [todayRes, drawsRes, resultsRes] = await Promise.all([
-        apiFetch<{ counter: CounterSnapshot; prizes: PrizeItem[] }>('/api/draws/today'),
+        apiFetch<{ counter: CounterSnapshot | null; prizes: PrizeItem[]; drawAvailable?: boolean }>('/api/draws/today'),
         apiFetch<{ draws: CounterSnapshot[] }>('/api/draws'),
         apiFetch<{ results: DrawResultItem[] }>('/api/results')
       ]);
@@ -290,6 +290,9 @@ export function App() {
     { id: 'history', label: 'HISTORY', icon: History },
     { id: 'profile', label: 'PROFILE', icon: User }
   ];
+  const visibleMobileNavItems = import.meta.env.PROD
+    ? mobileNavItems.filter((item) => !['tickets', 'history'].includes(item.id))
+    : mobileNavItems;
 
   return (
     <div className="min-h-screen bg-[#0B0C10] text-[#F5F2EA] flex flex-col pb-20 md:pb-0">
@@ -382,7 +385,7 @@ export function App() {
                 </div>
                 {notifications.length === 0 ? (
                   <p className="text-xs text-[#A6A39B]">
-                    {user ? 'No notifications.' : 'Sign in to view your demo notifications.'}
+                    {user ? 'No notifications.' : 'Sign in to view your notifications.'}
                   </p>
                 ) : (
                   <div className="space-y-2 max-h-60 overflow-y-auto">
@@ -508,7 +511,9 @@ export function App() {
               LUCKORA — YOUR DAY. YOUR CHANCE.
             </div>
             <p className="max-w-2xl leading-relaxed">
-              Legal Review Prototype: Simulated ticket records, simulated inventory figures, and simulated draw results. Real-money purchases, live ticket issuance, and real prize claims remain strictly disabled pending applicable Sri Lankan legal authorizations.
+              {import.meta.env.PROD
+                ? 'Account services are available. Draws, ticket purchases, ticket issuance, results, and prizes are not available before required licensing and approvals.'
+                : 'Local development data is simulated and is not valid for real transactions, tickets, or results.'}
             </p>
           </div>
           <div className="flex items-center gap-4">
@@ -526,8 +531,8 @@ export function App() {
         aria-label="Mobile Bottom Navigation"
         className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-[#15161B]/95 backdrop-blur-lg border-t border-[#D8B66D]/25 px-1.5 py-1.5 pb-[max(0.375rem,env(safe-area-inset-bottom))]"
       >
-        <div className="grid grid-cols-5 gap-1">
-          {mobileNavItems.map((item) => {
+        <div className={`grid ${import.meta.env.PROD ? 'grid-cols-3' : 'grid-cols-5'} gap-1`}>
+          {visibleMobileNavItems.map((item) => {
             const Icon = item.icon;
             const active = route === item.id;
             return (

@@ -23,8 +23,9 @@ LUCKORA combines a persistent SQLite ledger (`node:sqlite`), Server-Sent Events 
    - `LUCKORA_INITIAL_ADMIN_PASSWORD=<random secret, at least 16 characters>`
 4. Verify your sender domain in Resend before enabling account registration. Resend sends one-hour email-verification links and 30-minute password-reset links.
 5. On first production boot, the configured initial admin is created and seeded demo accounts are disabled. Remove the two `LUCKORA_INITIAL_ADMIN_*` secrets after confirming the new admin can sign in.
-6. Live payments, statutory ticket issuance, and real prize claims remain locked. Do not enable them until the required Sri Lankan approvals and an approved payment/acquiring integration are in place.
-7. Railway provisions HTTPS automatically and exposes `/`, `/admin`, `/api/*`, `/api/stream/counter`, and `/ws`.
+6. Production does not seed sample draws, tickets, results, or wallet activity. Existing prototype fixtures are hidden from production APIs. Customer registration, profile settings, support requests, and the admin support inbox remain available.
+7. Draws, ticket reservations, ticket issuance, KYC preview, bank-detail collection, payments, and prize claims remain unavailable in production until the required Sri Lankan licence, operating approvals, and approved provider integrations are in place.
+8. Railway provisions HTTPS automatically and exposes `/`, `/admin`, `/api/*`, `/api/stream/counter`, and `/ws`.
 
 ## Browser Authentication Deployment Note
 The browser app uses an HttpOnly session cookie. Keep the browser frontend and API on the same origin (the unified container above). The Android app can continue using bearer tokens against the API.
